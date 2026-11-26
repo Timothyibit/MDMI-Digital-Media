@@ -418,13 +418,13 @@ export const NotificationConfigPanel: React.FC<NotificationConfigPanelProps> = (
       {/* 4. Multi-Platform Device Push Integration */}
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             {platform === 'ios' ? (
-              <Apple className="w-4 h-4 text-neutral-800 dark:text-neutral-200" />
+              <Apple className="w-4 h-4 text-neutral-800 dark:text-neutral-200 shrink-0" />
             ) : platform === 'android' ? (
-              <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             ) : (
-              <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
             )}
             <span className="text-xs font-bold uppercase tracking-wider text-neutral-800 dark:text-neutral-200">
               {platform === 'android'
@@ -445,19 +445,19 @@ export const NotificationConfigPanel: React.FC<NotificationConfigPanelProps> = (
               {permission === 'granted'
                 ? 'Active'
                 : permission === 'denied'
-                ? 'Blocked'
-                : 'Not Prompted'}
+                ? 'Disabled in Settings'
+                : 'Ready to Enable'}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-start sm:justify-end">
             {permission !== 'granted' ? (
               <button
                 type="button"
                 onClick={() => requestPermission()}
                 className="px-3.5 py-1.5 bg-[#5E72E4] hover:bg-[#485ec4] text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
               >
-                {platform === 'android' ? 'Enable Phone Push' : 'Enable Browser Alerts'}
+                {platform === 'android' ? 'Allow Alerts' : 'Enable Browser Alerts'}
               </button>
             ) : (
               <button
@@ -501,10 +501,10 @@ export const NotificationConfigPanel: React.FC<NotificationConfigPanelProps> = (
         </div>
 
         {/* In-App Notifications Reassurance Banner */}
-        <div className="p-2.5 rounded-xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/40 flex items-center gap-2 text-xs text-blue-900 dark:text-blue-200">
-          <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0" />
+        <div className="p-2.5 rounded-xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/40 flex items-start gap-2 text-xs text-blue-900 dark:text-blue-200">
+          <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0 mt-1" />
           <p className="text-[11px]">
-            <strong>In-App Notifications Bar:</strong> Always active. All broadcasts and pastoral announcements show on your in-app notification bar whether OS push permissions are allowed or blocked.
+            <strong>Standard Android Scheduling:</strong> No special &ldquo;Alarms &amp; reminders&rdquo; permission is required. All daily reminders and personal alerts also appear in your in-app inbox even if OS notifications are turned off.
           </p>
         </div>
 

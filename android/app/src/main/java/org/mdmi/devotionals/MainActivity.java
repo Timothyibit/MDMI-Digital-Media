@@ -12,6 +12,7 @@ import com.codetrixstudio.capacitor.GoogleAuth.GoogleAuth;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(MdmiGoogleAuthPlugin.class);
         registerPlugin(GoogleAuth.class);
         createNotificationChannels();
         super.onCreate(savedInstanceState);

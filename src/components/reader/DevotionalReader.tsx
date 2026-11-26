@@ -249,7 +249,7 @@ export const DevotionalReader: React.FC<DevotionalReaderProps> = ({ devotional, 
       {/* Reader Navigation Header */}
       <View
         id="reader-header"
-        className={`px-4 py-2.5 flex-row items-center justify-between border-b ${
+        className={`px-3 sm:px-4 py-2.5 flex-row items-center justify-between border-b ${
           isDark
             ? 'bg-neutral-950 border-neutral-900'
             : 'bg-[#FAF9F6] border-neutral-200/80'
@@ -590,16 +590,16 @@ export const DevotionalReader: React.FC<DevotionalReaderProps> = ({ devotional, 
               : 'from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] border-slate-200/90 text-neutral-900'
           }`}
         >
-          <div className="flex items-center justify-between mb-3 pb-2.5 border-b border-black/5 dark:border-white/10">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2.5 border-b border-black/5 dark:border-white/10">
+            <div className="flex items-center gap-2 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-blue-500/15 dark:bg-blue-500/25 flex items-center justify-center shrink-0">
                 <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className="text-[10px] font-black uppercase tracking-wider text-blue-600 dark:text-blue-400">
                   Holy Scripture
                 </span>
-                <h4 className="text-xs sm:text-sm font-bold truncate max-w-[200px] sm:max-w-none text-neutral-900 dark:text-white">
+                <h4 className="text-xs sm:text-sm font-bold truncate max-w-[160px] sm:max-w-none text-neutral-900 dark:text-white">
                   {devotional.scripture}
                 </h4>
               </div>
@@ -614,7 +614,7 @@ export const DevotionalReader: React.FC<DevotionalReaderProps> = ({ devotional, 
                   author: devotional.authorName,
                 })
               }
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 transition-all text-xs font-semibold text-neutral-700 dark:text-neutral-200 shadow-xs cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 transition-all text-xs font-semibold text-neutral-700 dark:text-neutral-200 shadow-xs cursor-pointer shrink-0"
             >
               <Share2 className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400" />
               <span>Share Verse</span>
@@ -646,7 +646,7 @@ export const DevotionalReader: React.FC<DevotionalReaderProps> = ({ devotional, 
               Key Meditation For Today
             </span>
           </div>
-          <p className="text-sm sm:text-base font-semibold italic pl-10 leading-relaxed text-neutral-800 dark:text-neutral-100">
+          <p className="text-sm sm:text-base font-semibold italic pl-3 sm:pl-10 leading-relaxed text-neutral-800 dark:text-neutral-100">
             “{devotional.keyThought}”
           </p>
         </div>
@@ -667,7 +667,7 @@ export const DevotionalReader: React.FC<DevotionalReaderProps> = ({ devotional, 
               Prayer of Consecration
             </span>
           </div>
-          <p className="text-sm sm:text-base italic leading-relaxed pl-10 text-neutral-800 dark:text-neutral-100">
+          <p className="text-sm sm:text-base italic leading-relaxed pl-3 sm:pl-10 text-neutral-800 dark:text-neutral-100">
             {devotional.prayerPrompt}
           </p>
         </div>

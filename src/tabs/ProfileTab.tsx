@@ -188,7 +188,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
   const handleGoogleSignIn = async () => {
     setGoogleLoading(true);
     const res = await signInWithGoogle();
-    if (!res.success) {
+    if (!res.success && res.error !== 'Sign in was cancelled.') {
       openAuthGate(res.error || 'Please sign in or create your account in-app.');
     }
     setGoogleLoading(false);
@@ -236,19 +236,19 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
             </div>
           </div>
 
-          <div className="px-6 pb-6 pt-0 space-y-4">
-            <View className="flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-12">
-              <View className="flex-row items-end gap-3.5">
-                <div className="relative group">
+          <div className="px-4 sm:px-6 pb-5 sm:pb-6 pt-0 space-y-4">
+            <View className="flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4 -mt-9 sm:-mt-12">
+              <View className="flex-row items-end gap-3 min-w-0 flex-wrap sm:flex-nowrap">
+                <div className="relative group shrink-0">
                   {user?.photoUrl ? (
                     <img
                       src={user.photoUrl}
                       alt={user.displayName || 'Disciple Profile'}
-                      className="w-20 h-20 rounded-2xl object-cover border-4 border-white dark:border-neutral-900 shadow-[0_4px_14px_rgba(94,114,228,0.35)] shrink-0 bg-white dark:bg-neutral-800"
+                      className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-4 border-white dark:border-neutral-900 shadow-[0_4px_14px_rgba(94,114,228,0.35)] shrink-0 bg-white dark:bg-neutral-800"
                     />
                   ) : (
-                    <View className="w-20 h-20 rounded-2xl bg-[#5E72E4] border-4 border-white dark:border-neutral-900 items-center justify-center shadow-[0_4px_14px_rgba(94,114,228,0.35)] shrink-0">
-                      <Text className="text-white font-extrabold text-2xl">
+                    <View className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#5E72E4] border-4 border-white dark:border-neutral-900 items-center justify-center shadow-[0_4px_14px_rgba(94,114,228,0.35)] shrink-0">
+                      <Text className="text-white font-extrabold text-xl sm:text-2xl">
                         {user?.displayName ? user.displayName.charAt(0).toUpperCase() : 'D'}
                       </Text>
                     </View>
@@ -263,9 +263,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
                   </button>
                 </div>
 
-                <View className="pb-1">
+                <View className="pb-0.5 min-w-0 flex-1">
                   <View className="flex-row items-center gap-2 flex-wrap">
-                    <Text className="font-bold text-base text-[#172B4D] dark:text-white">
+                    <Text className="font-bold text-base text-[#172B4D] dark:text-white break-words">
                       {user?.displayName || 'Guest Disciple'}
                     </Text>
                     {user?.isAnonymous ? (
@@ -284,7 +284,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
                       </span>
                     )}
                   </View>
-                  <Text className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 font-mono">
+                  <Text className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 font-mono break-all">
                     {user?.email || (user?.isAnonymous ? 'Guest Member' : `Member ID: ${user?.uid.substring(0, 10)}`)}
                   </Text>
                 </View>
@@ -372,22 +372,44 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
 
           {/* Unverified Email Warning Banner */}
           {!user?.isAnonymous && user?.email && !user?.emailVerified && (
-            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-bold text-amber-900 dark:text-amber-300">
-                    Email Verification Pending
+            <div className="p-3.5 sm:p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 space-y-3 text-xs">
+              <div className="flex items-start gap-3 min-w-0">
+                {user.photoUrl ? (
+                  <img
+                    src={user.photoUrl}
+                    alt={user.displayName || 'Disciple'}
+                    className="w-10 h-10 rounded-xl object-cover border border-amber-500/30 shrink-0 bg-white dark:bg-neutral-800"
+                  />
+                ) : (
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300 font-extrabold text-sm flex items-center justify-center shrink-0">
+                    {(user.displayName || user.email || 'D').charAt(0).toUpperCase()}
+                  </div>
+                )}
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="font-bold text-amber-900 dark:text-amber-200 break-words">
+                      {user.displayName || 'Disciple Account'}
+                    </p>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-800 dark:text-amber-300">
+                      Verification Pending
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono font-semibold text-[#5E72E4] dark:text-blue-300 break-all mt-0.5">
+                    {user.email}
                   </p>
-                  <p className="text-[11px] text-amber-800/80 dark:text-amber-300/70 mt-0.5">
-                    Click the verification link sent to {user.email} to confirm your disciple profile.
+                  <p className="text-[11px] text-amber-800/85 dark:text-amber-200/80 mt-1 leading-relaxed">
+                    Open the verification link sent to your inbox, then tap Check Verified.
                   </p>
                   {verifyNotice && (
-                    <p className="text-[11px] font-semibold text-[#5E72E4] mt-1">{verifyNotice}</p>
+                    <p className="text-[11px] font-semibold text-[#5E72E4] dark:text-blue-300 mt-1.5 break-words">
+                      {verifyNotice}
+                    </p>
                   )}
                 </div>
               </div>
-              <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <MotionButton
                   size="sm"
                   variant="warning"
@@ -396,15 +418,14 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
                   onClick={handleResendVerify}
                   disabled={verifyLoading}
                 />
-                <button
-                  type="button"
+                <MotionButton
+                  size="sm"
+                  variant="secondary"
+                  icon={<Check className="w-3.5 h-3.5 text-emerald-600" />}
+                  label="Check Verified"
                   onClick={handleRefreshVerify}
                   disabled={verifyLoading}
-                  className="p-2 rounded-full border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-200 transition-colors cursor-pointer"
-                  title="Check verification status"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${verifyLoading ? 'animate-spin' : ''}`} />
-                </button>
+                />
               </div>
             </div>
           )}
@@ -464,9 +485,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
             </div>
           )}
 
-          <View className="mt-3 pt-3 border-t border-neutral-100 dark:border-neutral-800 flex-row items-center justify-between">
-            <View className="flex-row items-center gap-2">
-              <Database className="w-4 h-4 text-[#5E72E4]" />
+          <View className="mt-3 pt-3 border-t border-neutral-100 dark:border-neutral-800 flex-row flex-wrap items-center justify-between gap-2">
+            <View className="flex-row items-center gap-2 min-w-0">
+              <Database className="w-4 h-4 text-[#5E72E4] shrink-0" />
               <Text className="text-xs font-semibold text-neutral-600 dark:text-neutral-300">
                 Connected & Saved to Your Account
               </Text>
@@ -541,10 +562,10 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
         </div>
 
         {/* 2. Discipleship Milestones & Badges with Real Progress */}
-        <div className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)]">
-          <View className="flex-row items-center justify-between mb-4">
+        <div className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)]">
+          <View className="flex-row flex-wrap items-center justify-between gap-2 mb-4">
             <View className="flex-row items-center gap-2">
-              <Award className="w-5 h-5 text-amber-500" />
+              <Award className="w-5 h-5 text-amber-500 shrink-0" />
               <Text className="font-bold text-sm text-neutral-900 dark:text-white">
                 Spiritual Milestones
               </Text>
@@ -554,7 +575,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
             </Text>
           </View>
 
-          <View className="grid grid-cols-3 gap-2.5">
+          <View className="grid grid-cols-1 min-[380px]:grid-cols-3 gap-2.5">
             {[
               {
                 days: 7,
@@ -580,7 +601,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
                 <TouchableOpacity
                   key={badge.days}
                   onPress={() => triggerConfetti(badge.days)}
-                  className={`p-3.5 rounded-2xl border items-center text-center transition-all ${
+                  className={`p-3 sm:p-3.5 min-w-0 rounded-2xl border items-center text-center transition-all ${
                     badge.unlocked
                       ? 'bg-amber-500/10 border-amber-500/30 shadow-sm'
                       : 'bg-neutral-50 dark:bg-neutral-800/40 border-neutral-200 dark:border-neutral-800'
@@ -624,19 +645,19 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
         </div>
 
         {/* 3. Bookmarked Devotionals: ProductCardHorizontal (Template 3 Spec) */}
-        <div className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)]">
-          <View className="flex-row items-center justify-between mb-4">
-            <View className="flex-row items-center gap-2">
-              <Bookmark className="w-5 h-5 text-[#5E72E4]" />
+        <div className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)]">
+          <View className="flex-row flex-wrap items-center justify-between gap-2 mb-4">
+            <View className="flex-row items-center gap-2 min-w-0">
+              <Bookmark className="w-5 h-5 text-[#5E72E4] shrink-0" />
               <Text className="font-bold text-sm text-neutral-900 dark:text-white">
                 Saved Bookmarks ({bookmarkedDevotionals.length})
               </Text>
             </View>
             <TouchableOpacity
               onPress={() => setActiveTab('devotionals')}
-              className="px-3.5 py-1.5 rounded-full border border-[#5E72E4]/40 bg-[#5E72E4]/10 hover:bg-[#5E72E4] text-[#5E72E4] hover:text-white transition-colors flex-row items-center gap-1 shadow-sm"
+              className="px-3 py-1.5 rounded-full border border-[#5E72E4]/40 bg-[#5E72E4]/10 hover:bg-[#5E72E4] text-[#5E72E4] hover:text-white transition-colors flex-row items-center gap-1 shadow-sm shrink-0"
             >
-              <Text className="text-xs font-bold uppercase tracking-wider">
+              <Text className="text-[11px] sm:text-xs font-bold uppercase tracking-wider">
                 Explore Library
               </Text>
               <ChevronRight className="w-3.5 h-3.5" />
@@ -693,7 +714,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
         </div>
 
         {/* Notifications & Daily Reminders */}
-        <div className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
+        <div className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
           <AlertCard
             variant={notificationsActive ? "ministry-green" : "ministry-red"}
             badge={notificationsActive ? "Active Schedule • Discipling to Serve" : "Daily Quiet Time • Scheduled Prompt"}
@@ -716,7 +737,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
             </div>
 
             <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full">
-              <div className="w-full sm:flex-1 min-w-[260px] max-w-full sm:max-w-md">
+              <div className="w-full sm:flex-1 min-w-0 max-w-full sm:max-w-md">
                 <DateTimePicker
                   value={(() => {
                     const d = new Date();
@@ -783,13 +804,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
         </div>
 
         {/* Display & Accessibility */}
-        <div className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
+        <div className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
           <Text className="font-bold text-sm text-neutral-900 dark:text-white">
             Display & Experience
           </Text>
 
-          <View className="flex-row items-center justify-between pt-1">
-            <View>
+          <View className="flex-row flex-wrap items-center justify-between gap-3 pt-1">
+            <View className="min-w-0 flex-1 pr-2">
               <Text className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
                 Theme Mode
               </Text>
@@ -800,8 +821,8 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
             <ThemeToggle />
           </View>
 
-          <View className="flex-row items-center justify-between pt-3 border-t border-neutral-100 dark:border-neutral-800">
-            <View>
+          <View className="flex-row flex-wrap items-center justify-between gap-3 pt-3 border-t border-neutral-100 dark:border-neutral-800">
+            <View className="min-w-0 flex-1 pr-2">
               <Text className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
                 Reduced Motion
               </Text>
@@ -816,7 +837,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
           </View>
 
           <View className="flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-neutral-100 dark:border-neutral-800">
-            <View>
+            <View className="min-w-0 flex-1">
               <Text className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
                 App Intro & Onboarding Guide
               </Text>
@@ -824,7 +845,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
                 Replay the craft opening screen and interactive feature tour
               </Text>
             </View>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <MotionButton
                 size="sm"
                 variant="secondary"
@@ -854,13 +875,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
         {/* Device Diagnostics & Ministry Support Card */}
         {isAdmin ? (
           /* Admins & Overseers can inspect full runtime debug logs */
-          <div className="p-5 rounded-[24px] border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900/60 shadow-sm">
-            <View className="flex-row items-center justify-between">
-              <View className="flex-row items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-indigo-500/10 text-indigo-500 flex items-center justify-center">
+          <div className="p-4 sm:p-5 rounded-[24px] border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900/60 shadow-sm">
+            <View className="flex-row flex-wrap items-center justify-between gap-3">
+              <View className="flex-row items-center gap-3 min-w-0 flex-1">
+                <div className="w-10 h-10 rounded-xl bg-indigo-500/10 text-indigo-500 flex items-center justify-center shrink-0">
                   <Terminal className="w-5 h-5" />
                 </div>
-                <View>
+                <View className="min-w-0 flex-1">
                   <Text className="text-xs font-bold text-neutral-900 dark:text-white">
                     Overseer Diagnostics & Logs
                   </Text>
@@ -880,13 +901,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
           </div>
         ) : (
           /* Guests & Disciples: send diagnostic report to admin without seeing raw logs */
-          <div className="p-5 rounded-[24px] border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900/60 shadow-sm space-y-3">
-            <View className="flex-row items-center justify-between">
-              <View className="flex-row items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+          <div className="p-4 sm:p-5 rounded-[24px] border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900/60 shadow-sm space-y-3">
+            <View className="flex-row flex-wrap items-center justify-between gap-3">
+              <View className="flex-row items-center gap-3 min-w-0 flex-1">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
                   <Send className="w-5 h-5" />
                 </div>
-                <View>
+                <View className="min-w-0 flex-1">
                   <Text className="text-xs font-bold text-neutral-900 dark:text-white">
                     Ministry Technical Support
                   </Text>
@@ -914,13 +935,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onSelectDevotional }) =>
 
         {/* Overseer Console Card - Only visible to Admins */}
         {isAdmin && (
-          <div className="p-5 rounded-[24px] border border-[#84CC16]/40 bg-gradient-to-br from-[#F7FEE7] via-[#ECFCCB] to-[#D9F99D] dark:from-[#081F06] dark:via-[#113B09] dark:to-[#041203] text-[#14532D] dark:text-white shadow-sm">
-            <View className="flex-row items-center justify-between">
-              <View className="flex-row items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#84CC16]/15 text-[#65A30D] dark:text-[#84CC16] flex items-center justify-center">
+          <div className="p-4 sm:p-5 rounded-[24px] border border-[#84CC16]/40 bg-gradient-to-br from-[#F7FEE7] via-[#ECFCCB] to-[#D9F99D] dark:from-[#081F06] dark:via-[#113B09] dark:to-[#041203] text-[#14532D] dark:text-white shadow-sm">
+            <View className="flex-row flex-wrap items-center justify-between gap-3">
+              <View className="flex-row items-center gap-3 min-w-0 flex-1">
+                <div className="w-10 h-10 rounded-xl bg-[#84CC16]/15 text-[#65A30D] dark:text-[#84CC16] flex items-center justify-center shrink-0">
                   <ShieldCheck className="w-5 h-5" />
                 </div>
-                <View>
+                <View className="min-w-0 flex-1">
                   <Text className="text-xs font-bold text-neutral-900 dark:text-white">
                     Ministry Overseer Access
                   </Text>

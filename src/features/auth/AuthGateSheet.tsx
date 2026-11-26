@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Info,
   ArrowRight,
+  LogOut,
 } from 'lucide-react';
 import MotionButton from '@/components/ui/motion-button';
 import { useUIStore } from '../../store/useUIStore';
@@ -33,6 +34,7 @@ export const AuthGateSheet: React.FC = () => {
     sendPasswordReset,
     resendVerificationEmail,
     checkEmailVerification,
+    signOut,
   } = useAuthStore();
 
   const [mode, setMode] = useState<'signin' | 'register' | 'forgot' | 'verify'>(
@@ -71,6 +73,10 @@ export const AuthGateSheet: React.FC = () => {
     try {
       const res = await signInWithGoogle();
       if (res.success) {
+        if (res.redirected) {
+          setSuccessMessage('Redirecting to Google Sign-In...');
+          return;
+        }
         setSuccessMessage('Signed in with Google successfully! Your walk is now backed up.');
         setTimeout(() => {
           setIsGoogleLoading(false);
@@ -78,25 +84,11 @@ export const AuthGateSheet: React.FC = () => {
           closeAuthGate();
         }, 1500);
       } else {
-        if (res.error?.includes('popup-blocked') || res.error?.includes('popup')) {
-          setError('Browser popup blocked. Please allow popups or use the instant email sign-in form below.');
-        } else if (res.error?.includes('unauthorized-domain') || res.error?.includes('unauthorized')) {
-          setError('Unauthorized domain: Please add "localhost" to Firebase Console > Authentication > Settings > Authorized domains. For instant login, use Email Sign-In below.');
-        } else if (res.error?.includes('action') || res.error?.includes('invalid')) {
-          setError('Google OAuth is not supported inside Android APK WebView. Please sign in or register with Email & Password below.');
-        } else {
-          setError(res.error || 'Google Sign-In failed. Please use Email Sign-In below.');
-        }
+        setError(res.error || 'Google Sign-In failed. Please use Email Sign-In below.');
         setIsGoogleLoading(false);
       }
     } catch (err: any) {
-      if (err?.message?.includes('unauthorized-domain') || err?.code === 'auth/unauthorized-domain') {
-        setError('Unauthorized domain: Please add "localhost" to Firebase Console > Authentication > Settings > Authorized domains. For instant login, use Email Sign-In below.');
-      } else if (err?.message?.includes('popup-blocked') || err?.code === 'auth/popup-blocked') {
-        setError('Browser popup was blocked. Please allow popups or use the email form below.');
-      } else {
-        setError(err?.message || 'Google Sign-In encountered an issue.');
-      }
+      setError(err?.message || 'Google Sign-In encountered an issue. Please use Email Sign-In below.');
       setIsGoogleLoading(false);
     }
   };
@@ -217,8 +209,10 @@ export const AuthGateSheet: React.FC = () => {
         setSuccessMessage('A fresh verification link has been sent to your email address.');
         setTimeout(() => setSuccessMessage(null), 4000);
       } else {
-        setError(res.error || 'Could not send verification email.');
+        setError(res.error || 'Could not send verification email. Please try again.');
       }
+    } catch (err: any) {
+      setError(err?.message || 'Network timed out while sending verification link. Please retry.');
     } finally {
       setIsLoading(false);
     }
@@ -239,9 +233,23 @@ export const AuthGateSheet: React.FC = () => {
         setError('Email is not yet verified. Please click the link in your email inbox.');
         setCheckingVerification(false);
       }
-    } catch {
-      setError('Failed to refresh verification status.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not refresh verification status on this connection. Please retry.');
       setCheckingVerification(false);
+    }
+  };
+
+  const handleSwitchAccount = async () => {
+    setIsLoading(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      await signOut();
+      setMode('signin');
+    } catch {
+      setMode('signin');
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -259,16 +267,16 @@ export const AuthGateSheet: React.FC = () => {
           exit={{ y: '100%', opacity: 0 }}
           transition={{ type: 'spring', damping: 25, stiffness: 280 }}
           onClick={(e) => e.stopPropagation()}
-          className="w-full sm:max-w-md bg-white dark:bg-neutral-900 rounded-t-2xl sm:rounded-2xl border border-neutral-200 dark:border-neutral-800 shadow-2xl p-6 overflow-hidden max-h-[92vh] overflow-y-auto text-neutral-900 dark:text-neutral-100"
+          className="w-full sm:max-w-md bg-white dark:bg-neutral-900 rounded-t-2xl sm:rounded-2xl border border-neutral-200 dark:border-neutral-800 shadow-2xl p-4 sm:p-6 overflow-hidden max-h-[92vh] overflow-y-auto text-neutral-900 dark:text-neutral-100"
         >
           {/* Header */}
-          <div className="flex items-center justify-between pb-3.5 border-b border-[#E9ECEF] dark:border-neutral-800">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#5E72E4]/10 dark:bg-[#5E72E4]/20 text-[#5E72E4] flex items-center justify-center">
+          <div className="flex items-center justify-between gap-2 pb-3.5 border-b border-[#E9ECEF] dark:border-neutral-800">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className="w-9 h-9 rounded-xl bg-[#5E72E4]/10 dark:bg-[#5E72E4]/20 text-[#5E72E4] flex items-center justify-center shrink-0">
                 <ShieldCheck className="w-5 h-5" />
               </div>
-              <div>
-                <h3 className="font-extrabold text-base font-display-scripture text-[#172B4D] dark:text-white">
+              <div className="min-w-0 flex-1">
+                <h3 className="font-extrabold text-sm sm:text-base font-display-scripture text-[#172B4D] dark:text-white truncate">
                   {mode === 'signin'
                     ? 'Disciple Sign In'
                     : mode === 'register'
@@ -277,7 +285,7 @@ export const AuthGateSheet: React.FC = () => {
                     ? 'Forgot Password'
                     : 'Verify Your Email'}
                 </h3>
-                <p className="text-[11px] text-[#525F7F] dark:text-neutral-400">
+                <p className="text-[11px] text-[#525F7F] dark:text-neutral-400 truncate">
                   The Master's Discipleship Ministries
                 </p>
               </div>
@@ -286,7 +294,7 @@ export const AuthGateSheet: React.FC = () => {
               id="close-auth-gate-btn"
               onClick={closeAuthGate}
               aria-label="Close dialog"
-              className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+              className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors shrink-0"
             >
               <X className="w-5 h-5" />
             </button>
@@ -658,28 +666,60 @@ export const AuthGateSheet: React.FC = () => {
 
           {/* 4. EMAIL VERIFICATION MODE */}
           {mode === 'verify' && (
-            <div className="mt-4 space-y-4 text-center">
-              <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-                <Mail className="w-7 h-7" />
+            <div className="mt-4 space-y-4">
+              {/* Responsive Account Identity & Verification Card */}
+              <div className="p-3.5 sm:p-4 rounded-2xl border border-amber-500/25 bg-amber-500/5 dark:bg-amber-500/10 flex items-center gap-3 min-w-0">
+                {user?.photoUrl ? (
+                  <img
+                    src={user.photoUrl}
+                    alt={user.displayName || displayName || 'Disciple'}
+                    className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl object-cover border-2 border-white dark:border-neutral-800 shadow-sm shrink-0 bg-white dark:bg-neutral-800"
+                  />
+                ) : (
+                  <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#5E72E4] text-white font-extrabold text-lg sm:text-xl flex items-center justify-center border-2 border-white dark:border-neutral-800 shadow-sm shrink-0">
+                    {(user?.displayName || displayName || user?.email || email || 'D')
+                      .trim()
+                      .charAt(0)
+                      .toUpperCase()}
+                  </div>
+                )}
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-sm text-[#172B4D] dark:text-white break-words">
+                      {user?.displayName || displayName || 'Disciple Account'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                        user?.emailVerified
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {user?.emailVerified ? 'Verified' : 'Pending'}
+                    </span>
+                  </div>
+                  <p className="text-xs font-mono font-semibold text-[#5E72E4] dark:text-blue-300 break-all leading-snug">
+                    {user?.email || email || 'No email provided'}
+                  </p>
+                </div>
               </div>
 
-              <div>
-                <h4 className="font-extrabold text-base text-[#172B4D] dark:text-white">
+              <div className="text-center px-1">
+                <h4 className="font-extrabold text-sm sm:text-base text-[#172B4D] dark:text-white">
                   Verify Your Email Address
                 </h4>
                 <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-1.5 leading-relaxed">
-                  A verification link was dispatched to{' '}
-                  <span className="font-bold text-[#5E72E4]">{user?.email || email}</span>. Please click
-                  the link in your inbox to confirm your discipleship account.
+                  Open the confirmation link sent to your inbox (and check Spam/Promotions) to activate full fellowship sync on this account.
                 </p>
               </div>
 
-              <div className="space-y-2 pt-2">
+              <div className="space-y-2 pt-1">
                 <MotionButton
                   size="full"
                   variant="primary"
                   onClick={handleCheckVerification}
-                  disabled={checkingVerification}
+                  disabled={checkingVerification || isLoading}
                   icon={
                     checkingVerification ? (
                       <RefreshCw className="w-4 h-4 animate-spin text-white" />
@@ -687,16 +727,25 @@ export const AuthGateSheet: React.FC = () => {
                       <CheckCircle2 className="w-4 h-4 text-white" />
                     )
                   }
-                  label="I Have Verified My Email"
+                  label={checkingVerification ? 'Checking Status...' : 'I Have Verified My Email'}
                 />
 
                 <MotionButton
                   size="full"
                   variant="secondary"
                   onClick={handleResendVerification}
-                  disabled={isLoading}
-                  icon={<RefreshCw className="w-4 h-4" />}
-                  label="Resend Verification Link"
+                  disabled={isLoading || checkingVerification}
+                  icon={<RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />}
+                  label={isLoading ? 'Sending Link...' : 'Resend Verification Link'}
+                />
+
+                <MotionButton
+                  size="full"
+                  variant="ghost"
+                  onClick={handleSwitchAccount}
+                  disabled={isLoading || checkingVerification}
+                  icon={<LogOut className="w-4 h-4" />}
+                  label="Switch Account / Use Different Email"
                 />
 
                 <MotionButton

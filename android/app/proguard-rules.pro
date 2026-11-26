@@ -7,7 +7,8 @@
 -keep interface com.getcapacitor.** { *; }
 -keep class * extends com.getcapacitor.Plugin { *; }
 
-# Keep Codetrix Google Auth plugin
+# Keep app classes & Codetrix Google Auth plugin
+-keep class org.mdmi.devotionals.** { *; }
 -keep class com.codetrixstudio.capacitor.GoogleAuth.** { *; }
 
 # Keep Firebase messaging & notifications

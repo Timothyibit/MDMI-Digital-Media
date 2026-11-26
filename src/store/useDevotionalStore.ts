@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { Devotional, Comment } from '../types';
 import { SEED_DEVOTIONALS, SEED_COMMENTS } from '../data/seedDevotionals';
 import { useAuthStore } from './useAuthStore';
+import { useNotificationStore } from './useNotificationStore';
 import {
   isDevotionalLive,
   computeIsoFromZonedDateTime,
@@ -18,6 +19,7 @@ import {
 } from '../lib/firebase';
 
 let autoPublishTimer: any = null;
+const notifiedPublishedIds = new Set<string>();
 
 interface DevotionalState {
   devotionals: Devotional[];
@@ -647,6 +649,7 @@ export const useDevotionalStore = create<DevotionalState>((set, get) => {
       const now = new Date().toISOString();
       const current = get().devotionals;
       const target = current.find((d) => d.id === id);
+      const wasDraft = target ? target.publishedAt === null : true;
       const updated = current.map((d) =>
         d.id === id ? { ...d, publishedAt: now } : d
       );
@@ -662,6 +665,15 @@ export const useDevotionalStore = create<DevotionalState>((set, get) => {
         }
       } catch (err) {
         console.info('Publish status saved locally:', err);
+      }
+
+      if (wasDraft && target && !notifiedPublishedIds.has(id) && useAuthStore.getState().isAdmin) {
+        notifiedPublishedIds.add(id);
+        useNotificationStore.getState().triggerAutoNotification('new_devotional', {
+          title: target.title,
+          scripture: target.scripture,
+          devotionalId: target.id,
+        }).catch(() => {});
       }
     },
 
@@ -695,6 +707,15 @@ export const useDevotionalStore = create<DevotionalState>((set, get) => {
             console.info('Automatically published scheduled devotional:', dev.title);
           } catch (err) {
             console.info('Scheduled draft auto-publish noted locally:', err);
+          }
+
+          if (!notifiedPublishedIds.has(dev.id)) {
+            notifiedPublishedIds.add(dev.id);
+            useNotificationStore.getState().triggerAutoNotification('new_devotional', {
+              title: dev.title,
+              scripture: dev.scripture,
+              devotionalId: dev.id,
+            }).catch(() => {});
           }
         }
       }

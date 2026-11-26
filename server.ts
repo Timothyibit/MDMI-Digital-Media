@@ -327,18 +327,45 @@ async function startServer() {
   // -------------------------------------------------------------
   // Backend Notification & Push Registry (Web, Android, iOS)
   // -------------------------------------------------------------
+  const appletConfigPath = path.join(__dirname, 'firebase-applet-config.json');
+  let appletProjectId = 'gen-lang-client-0398777759';
+  let appletDatabaseId = '(default)';
+  try {
+    if (fs.existsSync(appletConfigPath)) {
+      const parsedCfg = JSON.parse(fs.readFileSync(appletConfigPath, 'utf8'));
+      if (parsedCfg.projectId) appletProjectId = parsedCfg.projectId;
+      if (parsedCfg.firestoreDatabaseId) appletDatabaseId = parsedCfg.firestoreDatabaseId;
+    }
+  } catch {
+    // fallback to defaults
+  }
+
   interface RegisteredDevice {
     id: string;
     platform: 'web' | 'android' | 'ios';
     permission: 'granted' | 'denied' | 'default';
     token?: string;
     userId?: string;
+    userGroup?: string;
+    emailVerified?: boolean;
+    isAdmin?: boolean;
     userAgent?: string;
     registeredAt: string;
     lastActiveAt: string;
   }
 
   const registeredDevices = new Map<string, RegisteredDevice>();
+  const dispatchedNotifIds = new Set<string>();
+  const firingScheduleLock = new Set<string>();
+
+  function rememberDispatchedId(id: string) {
+    if (!id) return;
+    dispatchedNotifIds.add(id);
+    if (dispatchedNotifIds.size > 1000) {
+      const first = dispatchedNotifIds.values().next().value;
+      if (first) dispatchedNotifIds.delete(first);
+    }
+  }
 
   // Register device permissions and push tokens from client
   app.post('/api/notifications/register', (req, res) => {
@@ -348,20 +375,31 @@ async function startServer() {
         permission = 'default',
         token,
         userId,
+        userGroup,
+        emailVerified,
+        isAdmin,
         userAgent,
         deviceId,
       } = req.body;
 
-      const id = deviceId || (token ? `tok_${token.slice(-12)}` : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      const id =
+        deviceId ||
+        (token
+          ? `tok_${token.slice(-12)}`
+          : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
 
+      const existing = registeredDevices.get(id);
       const deviceData: RegisteredDevice = {
         id,
         platform: ['web', 'android', 'ios'].includes(platform) ? platform : 'web',
         permission: ['granted', 'denied', 'default'].includes(permission) ? permission : 'default',
-        token: token || undefined,
-        userId: userId || undefined,
+        token: token || existing?.token || undefined,
+        userId: userId || existing?.userId || undefined,
+        userGroup: userGroup || existing?.userGroup || 'all',
+        emailVerified: typeof emailVerified === 'boolean' ? emailVerified : existing?.emailVerified,
+        isAdmin: typeof isAdmin === 'boolean' ? isAdmin : existing?.isAdmin,
         userAgent: userAgent || req.headers['user-agent'] || 'Unknown client',
-        registeredAt: registeredDevices.get(id)?.registeredAt || new Date().toISOString(),
+        registeredAt: existing?.registeredAt || new Date().toISOString(),
         lastActiveAt: new Date().toISOString(),
       };
 
@@ -382,14 +420,19 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------
-  // Production FCM v1 Push Messaging Engine (Delivers to Closed Apps)
+  // Google Auth & Firestore REST Helpers
   // -------------------------------------------------------------
+  let cachedFcmAuth: { accessToken: string; projectId: string; expiresAt: number } | null = null;
+
   async function getFcmAuth(): Promise<{ accessToken: string; projectId: string } | null> {
     try {
+      if (cachedFcmAuth && cachedFcmAuth.expiresAt > Date.now() + 60000) {
+        return { accessToken: cachedFcmAuth.accessToken, projectId: cachedFcmAuth.projectId };
+      }
+
       const { GoogleAuth } = await import('google-auth-library');
       let credentials: any = null;
 
-      // 1. Try local service-account.json on disk
       const saPath = path.join(__dirname, 'service-account.json');
       if (fs.existsSync(saPath)) {
         try {
@@ -399,25 +442,28 @@ async function startServer() {
         }
       }
 
-      // 2. Try environment variables
       if (!credentials) {
-        const envKey = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+        const envKey =
+          process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
         if (envKey) {
           try {
-            credentials = typeof envKey === 'string' && envKey.startsWith('{')
-              ? JSON.parse(envKey)
-              : null;
+            credentials =
+              typeof envKey === 'string' && envKey.trim().startsWith('{')
+                ? JSON.parse(envKey)
+                : null;
           } catch {}
         }
       }
 
-      const projectId = credentials?.project_id || 'gen-lang-client-0398777759';
+      const projectId = credentials?.project_id || appletProjectId;
 
-      const auth = new GoogleAuth({
-        credentials: credentials ? {
-          client_email: credentials.client_email,
-          private_key: credentials.private_key,
-        } : undefined,
+      const googleAuth = new GoogleAuth({
+        credentials: credentials
+          ? {
+              client_email: credentials.client_email,
+              private_key: credentials.private_key,
+            }
+          : undefined,
         projectId,
         scopes: [
           'https://www.googleapis.com/auth/firebase.messaging',
@@ -425,10 +471,16 @@ async function startServer() {
         ],
       });
 
-      const client = await auth.getClient();
+      const client = await googleAuth.getClient();
       const tokenObj = await client.getAccessToken();
       const accessToken = typeof tokenObj === 'string' ? tokenObj : tokenObj?.token;
       if (!accessToken) return null;
+
+      cachedFcmAuth = {
+        accessToken,
+        projectId,
+        expiresAt: Date.now() + 45 * 60 * 1000,
+      };
       return { accessToken, projectId };
     } catch (err: any) {
       console.info('FCM Auth check note:', err?.message || err);
@@ -436,101 +488,362 @@ async function startServer() {
     }
   }
 
-  // Gather FCM tokens from both memory and Firestore permanent device_tokens
-  async function collectAllFcmTokens(inMemoryTokens: string[]): Promise<string[]> {
-    const tokenSet = new Set<string>(inMemoryTokens.filter(Boolean));
-
-    try {
-      const authData = await getFcmAuth();
-      if (authData) {
-        const url = `https://firestore.googleapis.com/v1/projects/${authData.projectId}/databases/ai-studio-mdmidevotionals-67aa3489-e34b-4eff-bbe2-7bcb09ef2d19/documents/device_tokens`;
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${authData.accessToken}` },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.documents && Array.isArray(data.documents)) {
-            for (const docItem of data.documents) {
-              const tok = docItem.fields?.token?.stringValue;
-              if (tok) tokenSet.add(tok);
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.info('Firestore tokens gather note:', err);
+  function toFirestoreValue(val: any): any {
+    if (val === null || val === undefined) return { nullValue: null };
+    if (typeof val === 'string') return { stringValue: val };
+    if (typeof val === 'boolean') return { booleanValue: val };
+    if (typeof val === 'number') {
+      return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
     }
-
-    return Array.from(tokenSet);
+    if (Array.isArray(val)) {
+      return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
+    }
+    if (typeof val === 'object') {
+      const fields: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (v !== undefined) fields[k] = toFirestoreValue(v);
+      }
+      return { mapValue: { fields } };
+    }
+    return { stringValue: String(val) };
   }
 
-  // Dispatch High-Priority FCM v1 Push to all registered devices (wakes closed/killed apps)
-  async function dispatchFcmToAllDevices(title: string, body: string, dataPayload: Record<string, any> = {}) {
-    const inMemoryTokens = Array.from(registeredDevices.values()).map(d => d.token).filter((t): t is string => Boolean(t));
-    const allTokens = await collectAllFcmTokens(inMemoryTokens);
+  function fromFirestoreValue(val: any): any {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('nullValue' in val) return null;
+    if ('stringValue' in val) return val.stringValue;
+    if ('booleanValue' in val) return val.booleanValue;
+    if ('integerValue' in val) return parseInt(val.integerValue, 10);
+    if ('doubleValue' in val) return val.doubleValue;
+    if ('timestampValue' in val) return val.timestampValue;
+    if ('arrayValue' in val) {
+      return Array.isArray(val.arrayValue?.values)
+        ? val.arrayValue.values.map((v: any) => fromFirestoreValue(v))
+        : [];
+    }
+    if ('mapValue' in val) {
+      const out: Record<string, any> = {};
+      const fields = val.mapValue?.fields || {};
+      for (const [k, v] of Object.entries(fields)) {
+        out[k] = fromFirestoreValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  }
 
-    if (allTokens.length === 0) {
-      console.info('[FCM] No registered device tokens yet. Notification stored in Firestore for in-app delivery on launch.');
-      return { totalTokens: 0, delivered: 0, fcmActive: true };
+  function fromFirestoreDoc(docItem: any): Record<string, any> {
+    const out: Record<string, any> = {};
+    const fields = docItem?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = fromFirestoreValue(v);
+    }
+    if (docItem?.name) {
+      out.id = docItem.name.split('/').pop();
+    }
+    if (!out.createdAt && docItem?.createTime) {
+      out.createdAt = docItem.createTime;
+    }
+    return out;
+  }
+
+  function firestoreDocBaseUrl(projectId: string) {
+    return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${appletDatabaseId}/documents`;
+  }
+
+  async function firestoreListDocs(collectionId: string, pageSize = 100): Promise<any[]> {
+    const authData = await getFcmAuth();
+    if (!authData) return [];
+    try {
+      const url = `${firestoreDocBaseUrl(authData.projectId)}/${collectionId}?pageSize=${pageSize}`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${authData.accessToken}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data.documents) ? data.documents : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function firestoreRunQuery(structuredQuery: Record<string, any>): Promise<any[]> {
+    const authData = await getFcmAuth();
+    if (!authData) return [];
+    try {
+      const url = `${firestoreDocBaseUrl(authData.projectId)}:runQuery`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authData.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ structuredQuery }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows)) return [];
+      return rows.map((r: any) => r.document).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async function firestoreSetDoc(
+    collectionId: string,
+    docId: string,
+    fieldsObj: Record<string, any>,
+    overwrite = true
+  ): Promise<boolean> {
+    const authData = await getFcmAuth();
+    if (!authData) return false;
+    try {
+      const cleanFields: Record<string, any> = {};
+      for (const [k, v] of Object.entries(fieldsObj)) {
+        if (v !== undefined) cleanFields[k] = toFirestoreValue(v);
+      }
+      const querySuffix = overwrite ? '' : '?currentDocument.exists=false';
+      const url = `${firestoreDocBaseUrl(authData.projectId)}/${collectionId}/${encodeURIComponent(
+        docId
+      )}${querySuffix}`;
+      const res = await fetch(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${authData.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: cleanFields }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function firestorePatchDoc(
+    collectionId: string,
+    docId: string,
+    fieldsObj: Record<string, any>
+  ): Promise<boolean> {
+    const authData = await getFcmAuth();
+    if (!authData) return false;
+    try {
+      const cleanFields: Record<string, any> = {};
+      const fieldPaths: string[] = [];
+      for (const [k, v] of Object.entries(fieldsObj)) {
+        if (v !== undefined) {
+          cleanFields[k] = toFirestoreValue(v);
+          fieldPaths.push(`updateMask.fieldPaths=${encodeURIComponent(k)}`);
+        }
+      }
+      if (fieldPaths.length === 0) return true;
+      const url = `${firestoreDocBaseUrl(authData.projectId)}/${collectionId}/${encodeURIComponent(
+        docId
+      )}?${fieldPaths.join('&')}`;
+      const res = await fetch(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${authData.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: cleanFields }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function firestoreDeleteDoc(collectionId: string, docId: string): Promise<boolean> {
+    const authData = await getFcmAuth();
+    if (!authData) return false;
+    try {
+      const url = `${firestoreDocBaseUrl(authData.projectId)}/${collectionId}/${encodeURIComponent(docId)}`;
+      const res = await fetch(url, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authData.accessToken}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------
+  // Production FCM v1 Push Messaging Engine (Targeted + Pruned)
+  // -------------------------------------------------------------
+  interface FcmTargetFilter {
+    targetGroup?: string;
+    targetUserId?: string;
+    targetUserIds?: string[];
+  }
+
+  interface TokenCandidate {
+    token: string;
+    docId?: string;
+    userId?: string;
+    userGroup?: string;
+    emailVerified?: boolean;
+    isAdmin?: boolean;
+  }
+
+  function matchesTargetFilter(candidate: TokenCandidate, filter?: FcmTargetFilter): boolean {
+    if (!filter) return true;
+    if (filter.targetUserId) {
+      return Boolean(candidate.userId && candidate.userId === filter.targetUserId);
+    }
+    if (filter.targetUserIds && filter.targetUserIds.length > 0) {
+      return Boolean(candidate.userId && filter.targetUserIds.includes(candidate.userId));
+    }
+    const grp = filter.targetGroup;
+    if (!grp || grp === 'all') return true;
+    if (grp === 'verified') return candidate.emailVerified === true;
+    if (grp === 'unverified') return candidate.emailVerified === false;
+    if (grp === 'admins') return candidate.isAdmin === true;
+    return candidate.userGroup === grp;
+  }
+
+  async function collectTargetFcmTokens(filter?: FcmTargetFilter): Promise<TokenCandidate[]> {
+    const byToken = new Map<string, TokenCandidate>();
+
+    for (const dev of registeredDevices.values()) {
+      if (dev.token && dev.permission !== 'denied') {
+        byToken.set(dev.token, {
+          token: dev.token,
+          docId: dev.id,
+          userId: dev.userId,
+          userGroup: dev.userGroup,
+          emailVerified: dev.emailVerified,
+          isAdmin: dev.isAdmin,
+        });
+      }
+    }
+
+    const docs = await firestoreListDocs('device_tokens', 500);
+    for (const docItem of docs) {
+      const parsed = fromFirestoreDoc(docItem);
+      const tok = parsed.token;
+      if (!tok || parsed.permission === 'denied') continue;
+      byToken.set(tok, {
+        token: tok,
+        docId: parsed.deviceId || parsed.id,
+        userId: parsed.userId || undefined,
+        userGroup: parsed.userGroup || undefined,
+        emailVerified: typeof parsed.emailVerified === 'boolean' ? parsed.emailVerified : undefined,
+        isAdmin: typeof parsed.isAdmin === 'boolean' ? parsed.isAdmin : undefined,
+      });
+    }
+
+    return Array.from(byToken.values()).filter((c) => matchesTargetFilter(c, filter));
+  }
+
+  // Dispatch High-Priority FCM v1 Push in bounded parallel batches + prune dead tokens
+  async function dispatchFcmToAllDevices(
+    title: string,
+    body: string,
+    dataPayload: Record<string, any> = {},
+    targetFilter?: FcmTargetFilter
+  ) {
+    const candidates = await collectTargetFcmTokens(targetFilter);
+
+    if (candidates.length === 0) {
+      console.info(
+        '[FCM] No matching registered device tokens for target. Notification persisted in Firestore.'
+      );
+      return { totalTokens: 0, delivered: 0, pruned: 0, fcmActive: true };
     }
 
     const authData = await getFcmAuth();
     if (!authData) {
       console.warn('[FCM] Service Account not authenticated. Cannot dispatch remote push.');
-      return { totalTokens: allTokens.length, delivered: 0, fcmActive: false };
+      return { totalTokens: candidates.length, delivered: 0, pruned: 0, fcmActive: false };
     }
 
-    let delivered = 0;
-    for (const token of allTokens) {
-      try {
-        const res = await fetch(`https://fcm.googleapis.com/v1/projects/${authData.projectId}/messages:send`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${authData.accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            message: {
-              token,
-              notification: {
-                title,
-                body,
-              },
-              android: {
-                priority: 'high',
-                notification: {
-                  channelId: 'mdmi_channel',
-                  sound: 'default',
-                  icon: 'ic_stat_mdmi_logo',
-                  color: '#5E72E4',
-                  priority: 'high',
-                  visibility: 'public',
-                  defaultSound: true,
-                  defaultVibrateTimings: true,
-                },
-              },
-              data: {
-                ...dataPayload,
-                title,
-                body,
-              },
-            },
-          }),
-        });
-
-        if (res.ok) {
-          delivered++;
-        } else {
-          const errText = await res.text();
-          console.info(`[FCM] Token delivery response (${res.status}):`, errText.slice(0, 150));
-        }
-      } catch (e: any) {
-        console.info('[FCM] Send error:', e?.message);
+    const stringData: Record<string, string> = {
+      title: String(title || ''),
+      body: String(body || ''),
+    };
+    for (const [k, v] of Object.entries(dataPayload)) {
+      if (v !== undefined && v !== null) {
+        stringData[k] = typeof v === 'string' ? v : JSON.stringify(v);
       }
     }
 
-    console.log(`[FCM Push Result] Successfully dispatched to ${delivered}/${allTokens.length} devices.`);
-    return { totalTokens: allTokens.length, delivered, fcmActive: true };
+    let delivered = 0;
+    let pruned = 0;
+    const batchSize = 10;
+
+    for (let i = 0; i < candidates.length; i += batchSize) {
+      const chunk = candidates.slice(i, i + batchSize);
+      await Promise.allSettled(
+        chunk.map(async (candidate) => {
+          try {
+            const res = await fetch(
+              `https://fcm.googleapis.com/v1/projects/${authData.projectId}/messages:send`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${authData.accessToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  message: {
+                    token: candidate.token,
+                    notification: { title, body },
+                    android: {
+                      priority: 'high',
+                      notification: {
+                        channelId: 'mdmi_channel',
+                        sound: 'default',
+                        icon: 'ic_stat_mdmi_logo',
+                        color: '#5E72E4',
+                        priority: 'high',
+                        visibility: 'public',
+                        defaultSound: true,
+                        defaultVibrateTimings: true,
+                      },
+                    },
+                    data: stringData,
+                  },
+                }),
+                signal: AbortSignal.timeout(8000),
+              }
+            );
+
+            if (res.ok) {
+              delivered++;
+            } else {
+              const errText = await res.text();
+              if (
+                res.status === 404 ||
+                errText.includes('UNREGISTERED') ||
+                errText.includes('NOT_FOUND')
+              ) {
+                pruned++;
+                if (candidate.docId) {
+                  registeredDevices.delete(candidate.docId);
+                  firestoreDeleteDoc('device_tokens', candidate.docId).catch(() => {});
+                }
+              } else {
+                console.info(`[FCM] Token response (${res.status}):`, errText.slice(0, 140));
+              }
+            }
+          } catch (e: any) {
+            console.info('[FCM] Send error:', e?.message);
+          }
+        })
+      );
+    }
+
+    console.log(
+      `[FCM Push Result] Delivered ${delivered}/${candidates.length} (pruned ${pruned} stale tokens).`
+    );
+    return { totalTokens: candidates.length, delivered, pruned, fcmActive: true };
   }
 
   // Query notification status and device counts
@@ -544,7 +857,8 @@ async function startServer() {
       granted: devices.filter((d) => d.permission === 'granted').length,
     };
 
-    const hasServiceAccount = fs.existsSync(path.join(__dirname, 'service-account.json')) ||
+    const hasServiceAccount =
+      fs.existsSync(path.join(__dirname, 'service-account.json')) ||
       Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
 
     return res.json({
@@ -554,7 +868,9 @@ async function startServer() {
       fcm: {
         engine: 'FCM HTTP v1 High-Priority Push',
         serviceAccountConfigured: hasServiceAccount,
-        status: hasServiceAccount ? 'ACTIVE (Ready to push to closed/killed apps)' : 'NEEDS_CREDENTIALS',
+        status: hasServiceAccount
+          ? 'ACTIVE (Ready to push to closed/killed apps)'
+          : 'NEEDS_CREDENTIALS',
       },
       features: {
         webPush: true,
@@ -571,94 +887,204 @@ async function startServer() {
     try {
       const {
         title = 'Daily Word Available',
-        body = 'Today\'s meditation from The Master\'s Discipleship Ministries is ready.',
+        body = "Today's meditation from The Master's Discipleship Ministries is ready.",
         platform = 'android',
         devotionalId,
+        targetUserId,
       } = req.body;
 
-      const fcmResult = await dispatchFcmToAllDevices(title, body, {
-        notificationId: `test_${Date.now()}`,
-        devotionalId: devotionalId || 'daily-devotional',
-        type: 'broadcast',
-        platform,
-      });
+      const fcmResult = await dispatchFcmToAllDevices(
+        title,
+        body,
+        {
+          notificationId: `test_${Date.now()}`,
+          devotionalId: devotionalId || 'daily-devotional',
+          type: 'broadcast',
+          platform,
+        },
+        targetUserId ? { targetUserId } : undefined
+      );
 
       return res.json({
         success: true,
         message: `High-priority notification processed via FCM for ${platform.toUpperCase()}`,
         fcm: fcmResult,
       });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({ error: 'Failed to dispatch test notification' });
     }
   });
 
-  // Admin broadcast push endpoint - formats and dispatches High-Priority FCM payload for closed/killed apps
+  // Admin broadcast push endpoint - persists to Firestore if missing + dispatches targeted FCM
   app.post('/api/notifications/broadcast', async (req, res) => {
     try {
-      const { title, body, type = 'broadcast', devotionalId, createdBy } = req.body;
-      const broadcastId = `bcast_${Date.now()}`;
+      const {
+        id,
+        title,
+        body,
+        type = 'broadcast',
+        devotionalId,
+        createdBy,
+        targetGroup = 'all',
+        targetUserIds,
+        targetUserId,
+        ttlHours,
+        expiresAt,
+      } = req.body;
 
-      // Dispatch real high-priority push to all registered devices over Google FCM
-      const fcmResult = await dispatchFcmToAllDevices(title, body, {
-        notificationId: broadcastId,
-        devotionalId: devotionalId || '',
-        type: type || 'broadcast',
-        createdBy: createdBy || 'Ministry Overseer',
-      });
+      if (!title || !body) {
+        return res.status(400).json({ error: 'Notification title and body are required' });
+      }
 
-      console.log(`[Push Broadcast] Dispatched broadcast "${title}" by ${createdBy || 'Admin'}. FCM result:`, fcmResult);
+      const broadcastId =
+        id || `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      rememberDispatchedId(broadcastId);
+
+      const nowIso = new Date().toISOString();
+      const computedExpiresAt =
+        expiresAt ||
+        (ttlHours && Number(ttlHours) > 0
+          ? new Date(Date.now() + Number(ttlHours) * 3600 * 1000).toISOString()
+          : null);
+
+      // Ensure Firestore notifications collection has this doc if client wasn't able to write it directly
+      if (targetUserId) {
+        await firestoreSetDoc(
+          `users/${encodeURIComponent(targetUserId)}/notifications`,
+          broadcastId,
+          {
+            title,
+            body,
+            type: type || 'broadcast',
+            devotionalId: devotionalId || null,
+            createdBy: createdBy || 'Ministry Overseer',
+            createdAt: nowIso,
+            read: false,
+            targetGroup: 'personal',
+            targetUserId,
+            expiresAt: computedExpiresAt,
+            isPersonal: true,
+          },
+          true
+        ).catch(() => false);
+      } else {
+        await firestoreSetDoc(
+          'notifications',
+          broadcastId,
+          {
+            title,
+            body,
+            type: type || 'broadcast',
+            devotionalId: devotionalId || null,
+            createdBy: createdBy || 'Ministry Overseer',
+            createdAt: nowIso,
+            targetGroup: targetGroup || 'all',
+            targetUserIds: Array.isArray(targetUserIds) ? targetUserIds : null,
+            expiresAt: computedExpiresAt,
+            ttlHours: ttlHours ? Number(ttlHours) : null,
+          },
+          true
+        ).catch(() => false);
+      }
+
+      const fcmResult = await dispatchFcmToAllDevices(
+        title,
+        body,
+        {
+          notificationId: broadcastId,
+          devotionalId: devotionalId || '',
+          type: type || 'broadcast',
+          createdBy: createdBy || 'Ministry Overseer',
+          targetGroup: targetGroup || 'all',
+        },
+        {
+          targetGroup: targetGroup || 'all',
+          targetUserId,
+          targetUserIds: Array.isArray(targetUserIds) ? targetUserIds : undefined,
+        }
+      );
+
+      console.log(
+        `[Push Broadcast] Dispatched "${title}" [${targetGroup}] by ${createdBy || 'Admin'}. FCM:`,
+        fcmResult
+      );
 
       return res.json({
         success: true,
         broadcastId,
         activeDevicesCount: registeredDevices.size,
         fcm: fcmResult,
-        timestamp: new Date().toISOString(),
-        message: 'High-priority broadcast dispatched successfully across connected mobile and web devices',
+        timestamp: nowIso,
+        message: 'Broadcast persisted and dispatched across matching devices',
       });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({ error: 'Failed to synchronize broadcast' });
     }
   });
 
-  // Automatically watch Firestore notifications to guarantee any new document triggers High-Priority FCM
-  let lastDispatchedNotifTime = Date.now();
+  // Watch newest Firestore notifications via descending runQuery (prevents missing broadcasts when >5 exist)
+  let watcherInitialized = false;
   setInterval(async () => {
     try {
-      const authData = await getFcmAuth();
-      if (!authData) return;
-
-      const url = `https://firestore.googleapis.com/v1/projects/${authData.projectId}/databases/ai-studio-mdmidevotionals-67aa3489-e34b-4eff-bbe2-7bcb09ef2d19/documents/notifications?pageSize=5`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${authData.accessToken}` },
+      const docs = await firestoreRunQuery({
+        from: [{ collectionId: 'notifications' }],
+        orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+        limit: 25,
       });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data.documents || !Array.isArray(data.documents)) return;
-
-      for (const doc of data.documents) {
-        const createTimeStr = doc.createTime;
-        const createTime = new Date(createTimeStr).getTime();
-        if (createTime > lastDispatchedNotifTime) {
-          lastDispatchedNotifTime = createTime;
-          const title = doc.fields?.title?.stringValue || 'New Devotional Update';
-          const body = doc.fields?.body?.stringValue || '';
-          const devotionalId = doc.fields?.devotionalId?.stringValue || '';
-          const notifId = doc.name?.split('/').pop() || '';
-
-          console.log(`[Firestore Auto-Push] Detected new broadcast "${title}". Dispatching High-Priority FCM to devices...`);
-          await dispatchFcmToAllDevices(title, body, {
-            notificationId: notifId,
-            devotionalId,
-            type: 'broadcast',
-          });
-        }
+      if (docs.length === 0) {
+        watcherInitialized = true;
+        return;
       }
+
+      const now = Date.now();
+      for (const docItem of docs) {
+        const parsed = fromFirestoreDoc(docItem);
+        const notifId = parsed.id || '';
+        if (!notifId) continue;
+
+        if (!watcherInitialized) {
+          // On initial boot, mark pre-existing broadcasts as already handled so server restart never re-pushes old alerts
+          rememberDispatchedId(notifId);
+          continue;
+        }
+
+        if (dispatchedNotifIds.has(notifId)) continue;
+        rememberDispatchedId(notifId);
+
+        const createdMs = new Date(parsed.createdAt || docItem.createTime || 0).getTime();
+        // Never push stale notifications older than 10 minutes detected via polling
+        if (!createdMs || now - createdMs > 10 * 60 * 1000) continue;
+
+        // Skip expired notifications
+        if (parsed.expiresAt && new Date(parsed.expiresAt).getTime() <= now) continue;
+
+        const title = parsed.title || 'New Devotional Update';
+        const body = parsed.body || '';
+        if (!body && !title) continue;
+
+        console.log(`[Firestore Auto-Push] New broadcast "${title}" [${notifId}]. Dispatching FCM...`);
+        await dispatchFcmToAllDevices(
+          title,
+          body,
+          {
+            notificationId: notifId,
+            devotionalId: parsed.devotionalId || '',
+            type: parsed.type || 'broadcast',
+            createdBy: parsed.createdBy || 'Ministry Overseer',
+          },
+          {
+            targetGroup: parsed.targetGroup || 'all',
+            targetUserId: parsed.targetUserId,
+            targetUserIds: Array.isArray(parsed.targetUserIds) ? parsed.targetUserIds : undefined,
+          }
+        );
+      }
+
+      watcherInitialized = true;
     } catch {
-      // quiet
+      // quiet on transient network hiccups
     }
-  }, 5000);
+  }, 8000);
 
   // -------------------------------------------------------------
   // Backend Notification Timer & Recurring Scheduler Engine
@@ -678,7 +1104,10 @@ async function startServer() {
       intervalHours?: number;
     };
     autoEventType?: string;
-    status: 'active' | 'paused' | 'completed';
+    targetGroup?: string;
+    targetUserIds?: string[];
+    ttlHours?: number;
+    status: 'active' | 'paused' | 'completed' | 'cancelled';
     enabled: boolean;
     devotionalId?: string;
     createdAt: string;
@@ -689,6 +1118,7 @@ async function startServer() {
   }
 
   const serverSchedules = new Map<string, ServerScheduleItem>();
+  let schedulesHydrated = false;
 
   // Helper to calculate next recurrence on server
   function calculateServerNextRecurrence(rule: any, from = new Date()): Date {
@@ -698,11 +1128,16 @@ async function startServer() {
       return res;
     }
     if (rule.frequency === 'custom_hours') {
-      const h = Math.max(1, rule.intervalHours || 4);
+      const h = Math.max(1, Number(rule.intervalHours) || 4);
       res.setTime(res.getTime() + h * 3600 * 1000);
       return res;
     }
-    const [th, tm] = (rule.timeOfDay || '07:00').split(':').map((s: string) => parseInt(s, 10));
+    const [thRaw, tmRaw] = (rule.timeOfDay || '07:00')
+      .split(':')
+      .map((s: string) => parseInt(s, 10));
+    const th = isNaN(thRaw) ? 7 : thRaw;
+    const tm = isNaN(tmRaw) ? 0 : tmRaw;
+
     if (rule.frequency === 'daily') {
       const cand = new Date(from);
       cand.setHours(th, tm, 0, 0);
@@ -726,16 +1161,143 @@ async function startServer() {
     return res;
   }
 
+  async function hydrateSchedulesFromFirestore(force = false) {
+    if (schedulesHydrated && !force) return;
+    try {
+      const docs = await firestoreListDocs('notificationSchedules', 200);
+      for (const docItem of docs) {
+        const parsed = fromFirestoreDoc(docItem);
+        if (!parsed.id || !parsed.title) continue;
+        const item: ServerScheduleItem = {
+          id: parsed.id,
+          title: parsed.title,
+          body: parsed.body || '',
+          type: parsed.type || 'broadcast',
+          triggerType: parsed.triggerType || 'timer',
+          delayMinutes: parsed.delayMinutes,
+          scheduledAt: parsed.scheduledAt || undefined,
+          recurrence: parsed.recurrence || undefined,
+          autoEventType: parsed.autoEventType || undefined,
+          targetGroup: parsed.targetGroup || 'all',
+          targetUserIds: Array.isArray(parsed.targetUserIds) ? parsed.targetUserIds : undefined,
+          ttlHours: parsed.ttlHours ? Number(parsed.ttlHours) : undefined,
+          status: parsed.status || 'active',
+          enabled: parsed.enabled !== false,
+          devotionalId: parsed.devotionalId || undefined,
+          createdAt: parsed.createdAt || new Date().toISOString(),
+          lastTriggeredAt: parsed.lastTriggeredAt || undefined,
+          nextTriggerAt: parsed.nextTriggerAt || undefined,
+          triggerCount: Number(parsed.triggerCount) || 0,
+          createdBy: parsed.createdBy || 'Ministry Overseer',
+        };
+        serverSchedules.set(item.id, item);
+      }
+      schedulesHydrated = true;
+    } catch {
+      // retry next tick
+    }
+  }
+
+  async function executeServerScheduleTrigger(
+    item: ServerScheduleItem,
+    sourceTag: string
+  ): Promise<ServerScheduleItem> {
+    if (firingScheduleLock.has(item.id)) return item;
+    firingScheduleLock.add(item.id);
+    try {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const minuteBucket = Math.floor(now.getTime() / 60000);
+      const deterministicNotifId =
+        sourceTag === 'Manual Trigger'
+          ? `sched_${item.id}_manual_${Date.now()}`
+          : `sched_${item.id}_${minuteBucket}`;
+
+      rememberDispatchedId(deterministicNotifId);
+
+      const ttlHours = item.ttlHours || 24;
+      const expiresAt = new Date(now.getTime() + ttlHours * 3600 * 1000).toISOString();
+
+      // 1. Write actual notification doc into Firestore (idempotent by deterministic ID)
+      const created = await firestoreSetDoc(
+        'notifications',
+        deterministicNotifId,
+        {
+          title: item.title,
+          body: item.body,
+          type: item.type || 'broadcast',
+          devotionalId: item.devotionalId || null,
+          createdBy: `${item.createdBy || 'Ministry Overseer'} (${sourceTag})`,
+          createdAt: nowIso,
+          targetGroup: item.targetGroup || 'all',
+          targetUserIds: item.targetUserIds || null,
+          expiresAt,
+          ttlHours,
+          sourceScheduleId: item.id,
+        },
+        sourceTag === 'Manual Trigger'
+      );
+
+      // 2. Dispatch real FCM push to matching registered devices
+      if (created || sourceTag === 'Manual Trigger') {
+        await dispatchFcmToAllDevices(
+          item.title,
+          item.body,
+          {
+            notificationId: deterministicNotifId,
+            devotionalId: item.devotionalId || '',
+            type: item.type || 'broadcast',
+            createdBy: `${item.createdBy || 'Ministry Overseer'} (${sourceTag})`,
+            targetGroup: item.targetGroup || 'all',
+          },
+          {
+            targetGroup: item.targetGroup || 'all',
+            targetUserIds: item.targetUserIds,
+          }
+        );
+      }
+
+      // 3. Advance schedule state in memory and Firestore
+      const updated: ServerScheduleItem = {
+        ...item,
+        lastTriggeredAt: nowIso,
+        triggerCount: (item.triggerCount || 0) + 1,
+      };
+      if (item.triggerType === 'timer') {
+        updated.status = 'completed';
+      } else if (item.recurrence) {
+        updated.nextTriggerAt = calculateServerNextRecurrence(item.recurrence, now).toISOString();
+      }
+      serverSchedules.set(item.id, updated);
+
+      await firestorePatchDoc('notificationSchedules', item.id, {
+        status: updated.status,
+        lastTriggeredAt: updated.lastTriggeredAt,
+        nextTriggerAt: updated.nextTriggerAt || null,
+        triggerCount: updated.triggerCount,
+      });
+
+      console.log(`[Server Scheduler] Executed "${item.title}" [${sourceTag}] -> ${deterministicNotifId}`);
+      return updated;
+    } finally {
+      firingScheduleLock.delete(item.id);
+    }
+  }
+
+  // Hydrate schedules on server startup
+  hydrateSchedulesFromFirestore().catch(() => {});
+
   // List all server schedules
-  app.get('/api/notifications/schedules', (_req, res) => {
+  app.get('/api/notifications/schedules', async (_req, res) => {
+    await hydrateSchedulesFromFirestore(!schedulesHydrated);
     return res.json({
       success: true,
       schedules: Array.from(serverSchedules.values()),
     });
   });
 
-  // Create or sync schedule
-  app.post('/api/notifications/schedules', (req, res) => {
+  // Create or sync schedule (persists to Firestore + server memory)
+  app.post('/api/notifications/schedules', async (req, res) => {
     try {
       const {
         title,
@@ -747,24 +1309,30 @@ async function startServer() {
         recurrence,
         autoEventType,
         devotionalId,
+        targetGroup = 'all',
+        targetUserIds,
+        ttlHours,
         createdBy = 'Ministry Overseer',
+        enabled = true,
+        status = 'active',
       } = req.body;
 
       if (!title || !body) {
         return res.status(400).json({ error: 'Title and body are required' });
       }
 
-      const id = req.body.id || `srv_sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const id =
+        req.body.id || `srv_sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const now = new Date();
 
       let targetScheduledAt = scheduledAt;
       if (triggerType === 'timer' && !targetScheduledAt) {
-        const mins = delayMinutes ? Math.max(1, delayMinutes) : 5;
+        const mins = delayMinutes ? Math.max(1, Number(delayMinutes)) : 5;
         targetScheduledAt = new Date(now.getTime() + mins * 60 * 1000).toISOString();
       }
 
-      let nextTriggerAt: string | undefined = undefined;
-      if (triggerType === 'recurring' && recurrence) {
+      let nextTriggerAt: string | undefined = req.body.nextTriggerAt;
+      if ((triggerType === 'recurring' || triggerType === 'auto_event') && recurrence && !nextTriggerAt) {
         nextTriggerAt = calculateServerNextRecurrence(recurrence, now).toISOString();
       }
 
@@ -779,16 +1347,20 @@ async function startServer() {
         recurrence,
         autoEventType,
         devotionalId,
-        status: 'active',
-        enabled: true,
-        createdAt: now.toISOString(),
+        targetGroup: targetGroup || 'all',
+        targetUserIds: Array.isArray(targetUserIds) ? targetUserIds : undefined,
+        ttlHours: ttlHours ? Number(ttlHours) : undefined,
+        status,
+        enabled,
+        createdAt: req.body.createdAt || now.toISOString(),
         nextTriggerAt,
-        triggerCount: 0,
+        triggerCount: Number(req.body.triggerCount) || 0,
         createdBy,
       };
 
       serverSchedules.set(id, item);
-      console.log(`[Server Scheduler] Registered ${triggerType.toUpperCase()} trigger: "${title}"`);
+      await firestoreSetDoc('notificationSchedules', id, item, true).catch(() => false);
+      console.log(`[Server Scheduler] Synced ${triggerType.toUpperCase()} trigger: "${title}"`);
 
       return res.json({ success: true, schedule: item });
     } catch (err: any) {
@@ -797,73 +1369,89 @@ async function startServer() {
   });
 
   // Update schedule status / enabled
-  app.patch('/api/notifications/schedules/:id', (req, res) => {
+  app.patch('/api/notifications/schedules/:id', async (req, res) => {
     const { id } = req.params;
+    await hydrateSchedulesFromFirestore(!schedulesHydrated);
     const item = serverSchedules.get(id);
     if (!item) {
       return res.status(404).json({ error: 'Schedule not found' });
     }
 
     const updates = req.body;
-    const updated = { ...item, ...updates };
+    const updated: ServerScheduleItem = { ...item, ...updates };
     if (updates.enabled === true && updated.recurrence) {
-      updated.nextTriggerAt = calculateServerNextRecurrence(updated.recurrence, new Date()).toISOString();
+      updated.nextTriggerAt = calculateServerNextRecurrence(
+        updated.recurrence,
+        new Date()
+      ).toISOString();
       updated.status = 'active';
     }
     serverSchedules.set(id, updated);
+    await firestorePatchDoc('notificationSchedules', id, updates).catch(() => false);
     return res.json({ success: true, schedule: updated });
   });
 
   // Delete schedule
-  app.delete('/api/notifications/schedules/:id', (req, res) => {
+  app.delete('/api/notifications/schedules/:id', async (req, res) => {
     const { id } = req.params;
     serverSchedules.delete(id);
+    await firestoreDeleteDoc('notificationSchedules', id).catch(() => false);
     return res.json({ success: true, message: 'Schedule removed' });
   });
 
-  // Manual fire
-  app.post('/api/notifications/schedules/:id/fire', (req, res) => {
+  // Manual fire — actually writes Firestore notification + sends targeted FCM
+  app.post('/api/notifications/schedules/:id/fire', async (req, res) => {
     const { id } = req.params;
-    const item = serverSchedules.get(id);
+    await hydrateSchedulesFromFirestore(!schedulesHydrated);
+    let item = serverSchedules.get(id);
+
+    if (!item && req.body?.title) {
+      item = {
+        id,
+        title: req.body.title,
+        body: req.body.body || '',
+        type: req.body.type || 'broadcast',
+        triggerType: req.body.triggerType || 'timer',
+        recurrence: req.body.recurrence,
+        targetGroup: req.body.targetGroup || 'all',
+        targetUserIds: req.body.targetUserIds,
+        status: 'active',
+        enabled: true,
+        devotionalId: req.body.devotionalId,
+        createdAt: new Date().toISOString(),
+        triggerCount: 0,
+        createdBy: req.body.createdBy || 'Ministry Overseer',
+      };
+    }
+
     if (!item) {
       return res.status(404).json({ error: 'Schedule not found' });
     }
 
-    item.lastTriggeredAt = new Date().toISOString();
-    item.triggerCount += 1;
-    if (item.triggerType === 'timer') {
-      item.status = 'completed';
-    } else if (item.recurrence) {
-      item.nextTriggerAt = calculateServerNextRecurrence(item.recurrence, new Date()).toISOString();
-    }
-    serverSchedules.set(id, item);
-
+    const updated = await executeServerScheduleTrigger(item, 'Manual Trigger');
     return res.json({
       success: true,
-      message: `Triggered notification "${item.title}" across active devices`,
-      schedule: item,
+      message: `Triggered notification "${updated.title}" across active devices`,
+      schedule: updated,
     });
   });
 
   // Clear test notifications & test schedules on server (preserves automatic & real rules)
-  app.post('/api/notifications/clear-tests', (_req, res) => {
+  app.post('/api/notifications/clear-tests', async (_req, res) => {
     let removedCount = 0;
     for (const [id, item] of serverSchedules.entries()) {
       const isTest =
         id.startsWith('test') ||
         id.startsWith('seed-') ||
         id.startsWith('local-') ||
-        id.startsWith('srv_') ||
         id.includes('test') ||
-        item.title.toLowerCase().includes('test') ||
-        item.title.toLowerCase().includes('sample') ||
+        item.title.toLowerCase().includes('test notification') ||
         item.title.toLowerCase().includes('faith alert') ||
-        item.body.toLowerCase().includes('test') ||
-        item.body.toLowerCase().includes('testing');
+        item.body.toLowerCase().includes('testing delivery verification');
 
-      // Preserve automatic rules!
       if (isTest && item.triggerType !== 'auto_event') {
         serverSchedules.delete(id);
+        await firestoreDeleteDoc('notificationSchedules', id).catch(() => false);
         removedCount++;
       }
     }
@@ -875,31 +1463,24 @@ async function startServer() {
     });
   });
 
-  // Server background runner: runs every 20 seconds
-  setInterval(() => {
+  // Server background runner: runs every 20 seconds and actually dispatches Firestore + FCM alerts
+  setInterval(async () => {
+    await hydrateSchedulesFromFirestore(!schedulesHydrated);
     const now = Date.now();
-    for (const [id, item] of serverSchedules.entries()) {
+    for (const item of Array.from(serverSchedules.values())) {
       if (!item.enabled || item.status !== 'active') continue;
 
-      // Timer
       if (item.triggerType === 'timer' && item.scheduledAt) {
         if (new Date(item.scheduledAt).getTime() <= now) {
-          console.log(`[Server Scheduler] Fired timer trigger "${item.title}" to ${registeredDevices.size} registered devices`);
-          item.status = 'completed';
-          item.lastTriggeredAt = new Date().toISOString();
-          item.triggerCount += 1;
-          serverSchedules.set(id, item);
+          await executeServerScheduleTrigger(item, 'Timer Trigger').catch(() => {});
         }
-      }
-
-      // Recurring
-      if (item.triggerType === 'recurring' && item.nextTriggerAt && item.recurrence) {
+      } else if (
+        (item.triggerType === 'recurring' || item.triggerType === 'auto_event') &&
+        item.nextTriggerAt &&
+        item.recurrence
+      ) {
         if (new Date(item.nextTriggerAt).getTime() <= now) {
-          console.log(`[Server Scheduler] Fired recurring schedule "${item.title}"`);
-          item.lastTriggeredAt = new Date().toISOString();
-          item.triggerCount += 1;
-          item.nextTriggerAt = calculateServerNextRecurrence(item.recurrence, new Date()).toISOString();
-          serverSchedules.set(id, item);
+          await executeServerScheduleTrigger(item, 'Automated Schedule').catch(() => {});
         }
       }
     }

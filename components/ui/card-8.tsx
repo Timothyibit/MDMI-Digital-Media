@@ -235,20 +235,20 @@ const AlertCard = React.forwardRef<HTMLDivElement, AlertCardProps>(
             animate="visible"
             exit="exit"
             className={cn(
-              "relative w-full rounded-[24px] p-6 overflow-hidden transition-all duration-300",
+              "relative w-full rounded-[24px] p-4 sm:p-6 overflow-hidden transition-all duration-300",
               currentVariant.container,
               className
             )}
             {...props}
           >
             {/* Header: Icon, Badge, and Dismiss Button */}
-            <div className="flex items-start justify-between">
-              <div className="flex items-center gap-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-wrap">
                 {icon && (
                   <motion.div
                     variants={itemVariants}
                     className={cn(
-                      "flex h-12 w-12 items-center justify-center rounded-2xl shrink-0 backdrop-blur-md",
+                      "flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-2xl shrink-0 backdrop-blur-md",
                       currentVariant.iconBg
                     )}
                   >
@@ -258,7 +258,7 @@ const AlertCard = React.forwardRef<HTMLDivElement, AlertCardProps>(
                 {badge && (
                   <motion.span
                     variants={itemVariants}
-                    className="inline-flex items-center px-3 py-1 rounded-full text-xs font-black tracking-wide uppercase bg-black/25 text-white/95 backdrop-blur-md border border-white/20"
+                    className="inline-flex items-center px-2.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-xs font-black tracking-wide uppercase bg-black/25 text-white/95 backdrop-blur-md border border-white/20 max-w-full break-words"
                   >
                     {badge}
                   </motion.span>
@@ -270,7 +270,7 @@ const AlertCard = React.forwardRef<HTMLDivElement, AlertCardProps>(
                   variants={itemVariants}
                   type="button"
                   onClick={onDismiss}
-                  className="rounded-full p-2 text-white/70 hover:text-white hover:bg-white/20 transition-colors focus:outline-none focus:ring-2 focus:ring-white/40 cursor-pointer"
+                  className="rounded-full p-2 text-white/70 hover:text-white hover:bg-white/20 transition-colors focus:outline-none focus:ring-2 focus:ring-white/40 cursor-pointer shrink-0"
                   aria-label="Dismiss Alert"
                 >
                   <X className="h-5 w-5" />
@@ -279,12 +279,12 @@ const AlertCard = React.forwardRef<HTMLDivElement, AlertCardProps>(
             </div>
 
             {/* Content Section */}
-            <div className="mt-5 space-y-2">
+            <div className="mt-4 sm:mt-5 space-y-2">
               {/* Title */}
               <motion.h3
                 variants={itemVariants}
                 className={cn(
-                  "text-xl sm:text-2xl font-bold tracking-tight pr-8",
+                  "text-lg sm:text-2xl font-bold tracking-tight pr-2 sm:pr-8 break-words",
                   currentVariant.text
                 )}
               >
@@ -295,7 +295,7 @@ const AlertCard = React.forwardRef<HTMLDivElement, AlertCardProps>(
               <motion.p
                 variants={itemVariants}
                 className={cn(
-                  "text-sm max-w-[90%] leading-relaxed",
+                  "text-xs sm:text-sm max-w-full sm:max-w-[90%] leading-relaxed",
                   currentVariant.description
                 )}
               >

@@ -107,15 +107,15 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
           className="relative w-full max-w-lg bg-background text-foreground rounded-3xl border border-border shadow-2xl overflow-hidden flex flex-col my-auto max-h-[95vh]"
         >
           {/* Top navigation header */}
-          <div className="flex items-center justify-between px-5 pt-4 pb-2 border-b border-border/40 bg-card/60 backdrop-blur-sm z-20">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between px-4 sm:px-5 pt-3.5 sm:pt-4 pb-2 border-b border-border/40 bg-card/60 backdrop-blur-sm z-20 gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <MdmiLogo size={24} />
-              <span className="text-xs font-black uppercase tracking-wider text-foreground">
+              <span className="text-xs font-black uppercase tracking-wider text-foreground truncate">
                 MDMI Sanctuary
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 id="skip-onboarding-btn"
                 type="button"
@@ -136,7 +136,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
           </div>
 
           {/* Slide Content Area */}
-          <div className="flex-1 overflow-y-auto min-h-[460px] flex flex-col">
+          <div className="flex-1 overflow-y-auto min-h-[380px] sm:min-h-[460px] flex flex-col">
             <AnimatePresence mode="wait">
               {currentStep === 0 && (
                 <motion.div
@@ -177,7 +177,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                   initial="hidden"
                   animate="visible"
                   exit="exit"
-                  className="p-6 flex-1 flex flex-col justify-between space-y-6"
+                  className="p-4 sm:p-6 flex-1 flex flex-col justify-between space-y-5 sm:space-y-6"
                 >
                   <div className="space-y-4">
                     {/* Header badge & Title */}
@@ -186,7 +186,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <Volume2 className="w-3.5 h-3.5" />
                         Audio Companion
                       </span>
-                      <h2 className="text-2xl font-black font-display-scripture tracking-tight text-foreground">
+                      <h2 className="text-xl sm:text-2xl font-black font-display-scripture tracking-tight text-foreground">
                         Listen to the Spoken Word
                       </h2>
                       <p className="text-xs text-muted-foreground max-w-sm mx-auto">
@@ -197,22 +197,22 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                     {/* Audio Feature Showcase Card */}
                     <motion.div
                       variants={itemVariants}
-                      className="p-4 rounded-2xl bg-gradient-to-br from-emerald-500/5 via-primary/5 to-muted border border-border/80 shadow-sm space-y-3"
+                      className="p-3.5 sm:p-4 rounded-2xl bg-gradient-to-br from-emerald-500/5 via-primary/5 to-muted border border-border/80 shadow-sm space-y-3"
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-9 h-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center shadow-md shadow-emerald-500/25">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center shadow-md shadow-emerald-500/25 shrink-0">
                             <Volume2 className="w-5 h-5" />
                           </div>
-                          <div>
-                            <p className="text-xs font-bold text-foreground">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-foreground truncate">
                               Abiding in the True Vine
                             </p>
                             <p className="text-[10px] text-muted-foreground">Voice: Michael • 1.0x Pace</p>
                           </div>
                         </div>
 
-                        <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-[10px] border border-emerald-500/20">
+                        <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-[10px] border border-emerald-500/20 shrink-0">
                           Spoken Audio
                         </span>
                       </div>
@@ -222,10 +222,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <div className="h-full bg-emerald-500/70 rounded-full w-2/5" />
                       </div>
 
-                      <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t border-border/50">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-muted-foreground pt-1 border-t border-border/50">
                         <span>Hands-free devotional listening</span>
                         <span className="flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
-                          <Sparkles className="w-3 h-3" />
+                          <Sparkles className="w-3 h-3 shrink-0" />
                           Lockscreen controls supported
                         </span>
                       </div>
@@ -270,7 +270,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                   initial="hidden"
                   animate="visible"
                   exit="exit"
-                  className="p-6 flex-1 flex flex-col justify-between space-y-6"
+                  className="p-4 sm:p-6 flex-1 flex flex-col justify-between space-y-5 sm:space-y-6"
                 >
                   <div className="space-y-4">
                     {/* Header badge & Title */}
@@ -279,7 +279,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <Flame className="w-3.5 h-3.5" />
                         Habit & Fellowship
                       </span>
-                      <h2 className="text-2xl font-black font-display-scripture tracking-tight text-foreground">
+                      <h2 className="text-xl sm:text-2xl font-black font-display-scripture tracking-tight text-foreground">
                         Build a Lasting Devotional Walk
                       </h2>
                       <p className="text-xs text-muted-foreground max-w-sm mx-auto">
@@ -290,7 +290,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                     {/* Streak & Journal Visual Showcase */}
                     <motion.div
                       variants={itemVariants}
-                      className="grid grid-cols-2 gap-3"
+                      className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2.5 sm:gap-3"
                     >
                       <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex flex-col justify-between space-y-2">
                         <div className="flex items-center justify-between">
@@ -358,7 +358,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                   initial="hidden"
                   animate="visible"
                   exit="exit"
-                  className="p-6 flex-1 flex flex-col justify-between space-y-5"
+                  className="p-4 sm:p-6 flex-1 flex flex-col justify-between space-y-4 sm:space-y-5"
                 >
                   <div className="space-y-4">
                     {/* Header badge & Title */}
@@ -367,7 +367,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <Compass className="w-3.5 h-3.5" />
                         Personalize Your Walk
                       </span>
-                      <h2 className="text-2xl font-black font-display-scripture tracking-tight text-foreground">
+                      <h2 className="text-xl sm:text-2xl font-black font-display-scripture tracking-tight text-foreground">
                         Anchor Your Devotional Rhythm
                       </h2>
                       <p className="text-xs text-muted-foreground max-w-sm mx-auto">
@@ -381,7 +381,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <Clock className="w-3.5 h-3.5 text-primary" />
                         <span>Quiet Time Reminder</span>
                       </label>
-                      <div className="grid grid-cols-3 gap-2">
+                      <div className="grid grid-cols-1 min-[380px]:grid-cols-3 gap-2">
                         {[
                           { time: '06:00', label: 'Morning Dawn', sub: '6:00 AM' },
                           { time: '12:00', label: 'Midday Manna', sub: '12:00 PM' },
@@ -391,7 +391,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                             key={opt.time}
                             type="button"
                             onClick={() => setSelectedReminder(opt.time)}
-                            className={`p-2.5 rounded-xl border text-center transition-all ${
+                            className={`p-2 sm:p-2.5 rounded-xl border text-center transition-all ${
                               selectedReminder === opt.time
                                 ? 'bg-primary text-primary-foreground border-primary shadow-sm ring-2 ring-primary/30'
                                 : 'bg-card text-foreground border-border hover:bg-muted/80'
@@ -418,7 +418,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         <Sparkles className="w-3.5 h-3.5 text-amber-500" />
                         <span>Primary Spiritual Focus</span>
                       </label>
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
                         {['Spiritual Growth', 'Prayer Life', 'Consecration', 'Faith & Trust'].map((f) => (
                           <button
                             key={f}
@@ -439,14 +439,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
 
                   {/* Auth / Continue Action Options */}
                   <motion.div variants={itemVariants} className="space-y-2 pt-2 border-t border-border">
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
                       <button
                         id="onboarding-register-btn"
                         type="button"
                         onClick={handleRegister}
                         className="py-2.5 px-3 rounded-xl bg-primary hover:bg-primary/90 active:scale-[0.98] text-primary-foreground font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md transition-all"
                       >
-                        <UserPlus className="w-4 h-4" />
+                        <UserPlus className="w-4 h-4 shrink-0" />
                         <span>Create Account</span>
                       </button>
 
@@ -456,7 +456,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                         onClick={handleSignIn}
                         className="py-2.5 px-3 rounded-xl border border-border bg-card hover:bg-muted active:scale-[0.98] text-foreground font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all"
                       >
-                        <LogIn className="w-4 h-4" />
+                        <LogIn className="w-4 h-4 shrink-0" />
                         <span>Sign In</span>
                       </button>
                     </div>
@@ -467,7 +467,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
                       onClick={handleComplete}
                       className="w-full py-2.5 rounded-xl bg-muted/60 hover:bg-muted text-foreground text-xs font-bold flex items-center justify-center gap-1.5 transition-colors border border-border/60"
                     >
-                      <HeartHandshake className="w-4 h-4 text-primary" />
+                      <HeartHandshake className="w-4 h-4 text-primary shrink-0" />
                       <span>Enter Sanctuary as Guest Disciple</span>
                     </button>
                   </motion.div>

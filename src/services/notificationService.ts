@@ -179,11 +179,36 @@ export function getApiBaseUrl(): string {
   return '';
 }
 
+/** Fetch wrapper with timeout so slow or bad mobile networks fail fast instead of hanging */
+export async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface DeviceUserMetadata {
+  userGroup?: string;
+  emailVerified?: boolean;
+  isAdmin?: boolean;
+}
+
 /** Sync device notification state and registration with backend server */
 export async function syncDeviceRegistration(
   permission: NotificationPermission,
   userId?: string,
-  token?: string
+  token?: string,
+  userMeta?: DeviceUserMetadata
 ): Promise<{ success: boolean; data?: any }> {
   try {
     const platform = detectPlatform();
@@ -194,38 +219,54 @@ export async function syncDeviceRegistration(
     }
 
     const savedToken = token || localStorage.getItem('mdmi_fcm_token') || undefined;
+    const savedGroup =
+      userMeta?.userGroup || localStorage.getItem('mdmi_user_notif_group') || 'all';
 
     // 1. Record directly in Firestore device_tokens collection for permanent cloud persistence
     try {
       const { db, doc, setDoc, serverTimestamp } = await import('../lib/firebase');
-      await setDoc(doc(db, 'device_tokens', deviceId), {
-        deviceId,
-        token: savedToken || null,
-        platform,
-        permission,
-        userId: userId || null,
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-        updatedAt: serverTimestamp(),
-      }, { merge: true });
-      console.info('Device token successfully recorded in Firestore device_tokens:', deviceId, Boolean(savedToken));
+      await setDoc(
+        doc(db, 'device_tokens', deviceId),
+        {
+          deviceId,
+          token: savedToken || null,
+          platform,
+          permission,
+          userId: userId || null,
+          userGroup: savedGroup,
+          emailVerified:
+            typeof userMeta?.emailVerified === 'boolean' ? userMeta.emailVerified : null,
+          isAdmin: typeof userMeta?.isAdmin === 'boolean' ? userMeta.isAdmin : null,
+          userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     } catch (dbErr) {
       console.info('Firestore device token write notice:', dbErr);
     }
 
     // 2. Sync to backend API endpoint (using Cloud Run URL on mobile)
     const baseUrl = getApiBaseUrl();
-    const res = await fetch(`${baseUrl}/api/notifications/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        platform,
-        permission,
-        deviceId,
-        token: savedToken,
-        userId: userId || undefined,
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-      }),
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/notifications/register`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform,
+          permission,
+          deviceId,
+          token: savedToken,
+          userId: userId || undefined,
+          userGroup: savedGroup,
+          emailVerified: userMeta?.emailVerified,
+          isAdmin: userMeta?.isAdmin,
+          userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        }),
+      },
+      8000
+    );
 
     if (!res.ok) throw new Error('Registration HTTP status ' + res.status);
     const data = await res.json();
@@ -300,10 +341,12 @@ export async function initPushNotifications(
       syncDeviceRegistration('granted', undefined, existingToken).catch(() => {});
     }
 
-    // 4. Check & Request Permissions
+    // 4. Check permissions silently; only prompt once on initial install if 'prompt'
     let permStatus = await PushNotifications.checkPermissions();
-    if (permStatus.receive === 'prompt') {
-      permStatus = await PushNotifications.requestPermissions();
+    const alreadyPrompted = localStorage.getItem('mdmi_push_perm_prompted') === 'true';
+    if (permStatus.receive === 'prompt' && !alreadyPrompted) {
+      localStorage.setItem('mdmi_push_perm_prompted', 'true');
+      permStatus = await PushNotifications.requestPermissions().catch(() => permStatus);
     }
     if (permStatus.receive === 'granted') {
       await PushNotifications.register();
@@ -321,15 +364,19 @@ export async function triggerBackendTestPush(
   try {
     const platform = detectPlatform();
     const baseUrl = getApiBaseUrl();
-    const res = await fetch(`${baseUrl}/api/notifications/test-push`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        platform,
-        title: title || 'Daily Devotional Ready',
-        body: body || 'Today’s meditation from The Master’s Discipleship Ministries is published.',
-      }),
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/notifications/test-push`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform,
+          title: title || 'Daily Devotional Ready',
+          body: body || 'Today’s meditation from The Master’s Discipleship Ministries is published.',
+        }),
+      },
+      8000
+    );
 
     if (!res.ok) throw new Error('Test push failed');
     const data = await res.json();
@@ -343,11 +390,15 @@ export async function triggerBackendTestPush(
 export async function syncScheduleToBackend(schedule: any): Promise<boolean> {
   try {
     const baseUrl = getApiBaseUrl();
-    const res = await fetch(`${baseUrl}/api/notifications/schedules`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(schedule),
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/notifications/schedules`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(schedule),
+      },
+      8000
+    );
     return res.ok;
   } catch {
     return false;
@@ -358,9 +409,13 @@ export async function syncScheduleToBackend(schedule: any): Promise<boolean> {
 export async function deleteScheduleFromBackend(id: string): Promise<boolean> {
   try {
     const baseUrl = getApiBaseUrl();
-    const res = await fetch(`${baseUrl}/api/notifications/schedules/${id}`, {
-      method: 'DELETE',
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/notifications/schedules/${id}`,
+      {
+        method: 'DELETE',
+      },
+      8000
+    );
     return res.ok;
   } catch {
     return false;
@@ -371,10 +426,14 @@ export async function deleteScheduleFromBackend(id: string): Promise<boolean> {
 export async function clearBackendTestNotifications(): Promise<{ success: boolean; removedCount?: number }> {
   try {
     const baseUrl = getApiBaseUrl();
-    const res = await fetch(`${baseUrl}/api/notifications/clear-tests`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/notifications/clear-tests`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      },
+      8000
+    );
     if (!res.ok) return { success: false };
     const data = await res.json();
     return { success: true, removedCount: data.removedCount };
@@ -383,18 +442,27 @@ export async function clearBackendTestNotifications(): Promise<{ success: boolea
   }
 }
 
-export async function checkAndSyncNotificationPermission(userId?: string): Promise<NotificationPermission> {
+export async function checkAndSyncNotificationPermission(
+  userId?: string,
+  userMeta?: DeviceUserMetadata
+): Promise<NotificationPermission> {
   // If running as native Capacitor Android
   if (typeof window !== 'undefined' && Capacitor.isNativePlatform()) {
     try {
       const res = await LocalNotifications.checkPermissions();
-      const granted = res.display === 'granted';
-      if (granted) {
+      if (res.display === 'granted') {
         localStorage.setItem('mdmi_notification_permission', 'granted');
         await ensureNotificationChannels();
-        syncDeviceRegistration('granted', userId).catch(() => {});
+        syncDeviceRegistration('granted', userId, undefined, userMeta).catch(() => {});
         return 'granted';
       }
+      if (res.display === 'denied') {
+        localStorage.setItem('mdmi_notification_permission', 'denied');
+        return 'denied';
+      }
+      // 'prompt' or 'prompt-with-rationale' -> treat as 'default' (ready to ask), NEVER 'denied'
+      localStorage.setItem('mdmi_notification_permission', 'default');
+      return 'default';
     } catch (e) {
       console.warn('Native check permissions note:', e);
     }
@@ -404,14 +472,16 @@ export async function checkAndSyncNotificationPermission(userId?: string): Promi
   if (typeof window !== 'undefined' && 'Notification' in window) {
     if (Notification.permission === 'granted') {
       localStorage.setItem('mdmi_notification_permission', 'granted');
-      syncDeviceRegistration('granted', userId).catch(() => {});
+      syncDeviceRegistration('granted', userId, undefined, userMeta).catch(() => {});
       return 'granted';
     }
     return Notification.permission;
   }
 
   const stored = typeof window !== 'undefined' ? localStorage.getItem('mdmi_notification_permission') : null;
-  return stored === 'granted' ? 'granted' : 'denied';
+  if (stored === 'granted') return 'granted';
+  if (stored === 'denied') return 'denied';
+  return 'default';
 }
 
 export async function requestDeviceNotificationPermission(userId?: string): Promise<NotificationPermission> {
@@ -510,19 +580,15 @@ export async function showDeviceNotification(
     createdBy: options.data?.createdBy || 'Ministry Overseer',
   };
 
-  // 1. Native Android notification banner via Capacitor LocalNotifications
+  // 1. Native Android notification banner via Capacitor LocalNotifications (silent check — never loop permission prompt)
   if (typeof window !== 'undefined' && Capacitor.isNativePlatform()) {
     try {
-      await ensureNotificationChannels();
-
       const perm = await LocalNotifications.checkPermissions();
       if (perm.display !== 'granted') {
-        const req = await LocalNotifications.requestPermissions();
-        if (req.display !== 'granted') {
-          console.warn('Native notification permission not granted on device.');
-          return false;
-        }
+        return false;
       }
+
+      await ensureNotificationChannels();
 
       await LocalNotifications.schedule({
         notifications: [
@@ -534,6 +600,8 @@ export async function showDeviceNotification(
             smallIcon: 'ic_stat_mdmi_logo',
             iconColor: '#5E72E4',
             sound: undefined,
+            isExactNotification: false,
+            isExactMandatory: false,
             extra: payloadData,
             schedule: {
               at: new Date(Date.now() + 100),
@@ -680,11 +748,10 @@ export async function scheduleNativeDailyReminder(
     const hour = parseInt(parts[0], 10) || 7;
     const minute = parseInt(parts[1], 10) || 0;
 
-    // Check / request permission first if needed
+    // Check permission silently — never loop Android prompt from background schedulers
     const perm = await LocalNotifications.checkPermissions();
     if (perm.display !== 'granted') {
-      const req = await LocalNotifications.requestPermissions();
-      if (req.display !== 'granted') return false;
+      return false;
     }
 
     await ensureNotificationChannels();
@@ -694,7 +761,7 @@ export async function scheduleNativeDailyReminder(
 
     const soundOn = isNotificationSoundEnabled();
 
-    // Schedule persistent native daily alarm with High Priority channel
+    // Schedule inexact recurring daily reminder (Play Store compliant: no USE_EXACT_ALARM / exact alarm screen loop)
     await LocalNotifications.schedule({
       notifications: [
         {
@@ -702,6 +769,8 @@ export async function scheduleNativeDailyReminder(
           title,
           body,
           channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+          isExactNotification: false,
+          isExactMandatory: false,
           schedule: {
             on: {
               hour,
@@ -716,7 +785,7 @@ export async function scheduleNativeDailyReminder(
       ],
     });
 
-    console.info(`Native daily reminder successfully registered for ${hour}:${String(minute).padStart(2, '0')}`);
+    console.info(`Native daily reminder registered for ${hour}:${String(minute).padStart(2, '0')}`);
     return true;
   } catch (err) {
     console.warn('Native daily reminder scheduling notice:', err);
@@ -735,8 +804,8 @@ export function getNumericNotificationId(strId: string): number {
 }
 
 /**
- * Schedules a precise one-off timer notification with Android's native AlarmManager.
- * Guaranteed to wake device and fire on schedule even when app is closed, killed, or idle.
+ * Schedules a one-off inexact timer notification via Capacitor LocalNotifications.
+ * Uses isExactNotification: false so Android never opens the "Alarms & reminders" screen.
  */
 export async function scheduleNativeTimer(
   scheduleId: string,
@@ -749,16 +818,15 @@ export async function scheduleNativeTimer(
     return false;
   }
   try {
+    const perm = await LocalNotifications.checkPermissions();
+    if (perm.display !== 'granted') {
+      return false;
+    }
+
     const numId = getNumericNotificationId(scheduleId);
     await ensureNotificationChannels();
 
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display !== 'granted') {
-      const req = await LocalNotifications.requestPermissions();
-      if (req.display !== 'granted') return false;
-    }
-
-    // Cancel any previous alarm with this numeric ID
+    // Cancel any previous notification with this numeric ID
     await LocalNotifications.cancel({ notifications: [{ id: numId }] }).catch(() => {});
 
     // If trigger date is in the past, do not schedule
@@ -775,6 +843,8 @@ export async function scheduleNativeTimer(
           title,
           body,
           channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+          isExactNotification: false,
+          isExactMandatory: false,
           schedule: {
             at: triggerDate,
             allowWhileIdle: true,
@@ -791,7 +861,7 @@ export async function scheduleNativeTimer(
       ],
     });
 
-    console.info(`Native hardware timer alarm registered [ID ${numId}] for ${triggerDate.toISOString()}`);
+    console.info(`Native timer notification registered [ID ${numId}] for ${triggerDate.toISOString()}`);
     return true;
   } catch (err) {
     console.warn('Native timer scheduling notice:', err);
@@ -800,8 +870,8 @@ export async function scheduleNativeTimer(
 }
 
 /**
- * Schedules a recurring notification directly with Android's native AlarmManager.
- * Runs on repeat (daily, weekly, hourly) even when app is killed or device reboots.
+ * Schedules a recurring inexact notification via Capacitor LocalNotifications.
+ * Uses isExactNotification: false so Android never opens "Alarms & reminders".
  */
 export async function scheduleNativeRecurring(
   scheduleId: string,
@@ -819,15 +889,13 @@ export async function scheduleNativeRecurring(
     return false;
   }
   try {
-    const numId = getNumericNotificationId(scheduleId);
-    await ensureNotificationChannels();
-
     const perm = await LocalNotifications.checkPermissions();
     if (perm.display !== 'granted') {
-      const req = await LocalNotifications.requestPermissions();
-      if (req.display !== 'granted') return false;
+      return false;
     }
 
+    const numId = getNumericNotificationId(scheduleId);
+    await ensureNotificationChannels();
     await LocalNotifications.cancel({ notifications: [{ id: numId }] }).catch(() => {});
 
     const soundOn = isNotificationSoundEnabled();
@@ -843,6 +911,8 @@ export async function scheduleNativeRecurring(
             title,
             body,
             channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+            isExactNotification: false,
+            isExactMandatory: false,
             schedule: {
               on: { hour, minute },
               repeats: true,
@@ -859,7 +929,6 @@ export async function scheduleNativeRecurring(
           },
         ],
       });
-      console.info(`Native recurring daily alarm registered [ID ${numId}] for ${hour}:${String(minute).padStart(2, '0')}`);
       return true;
     }
 
@@ -872,6 +941,8 @@ export async function scheduleNativeRecurring(
           title,
           body,
           channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+          isExactNotification: false,
+          isExactMandatory: false,
           schedule: {
             on: { weekday: capWeekday, hour, minute },
             repeats: true,
@@ -889,7 +960,6 @@ export async function scheduleNativeRecurring(
       });
 
       await LocalNotifications.schedule({ notifications: notifs });
-      console.info(`Native recurring weekly alarms registered [base ID ${numId}]`);
       return true;
     }
 
@@ -901,6 +971,8 @@ export async function scheduleNativeRecurring(
             title,
             body,
             channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+            isExactNotification: false,
+            isExactMandatory: false,
             schedule: {
               every: 'hour',
               allowWhileIdle: true,
@@ -919,11 +991,9 @@ export async function scheduleNativeRecurring(
       return true;
     }
 
-    const nextDate = new Date();
-    nextDate.setHours(hour, minute, 0, 0);
-    if (nextDate.getTime() <= Date.now() + 5000) {
-      nextDate.setDate(nextDate.getDate() + 1);
-    }
+    // custom_hours: schedule next occurrence using exact intervalHours (without invalid repeats: true)
+    const hours = Math.max(1, Number(recurrence.intervalHours) || 4);
+    const nextDate = new Date(Date.now() + hours * 3600 * 1000);
 
     await LocalNotifications.schedule({
       notifications: [
@@ -932,9 +1002,10 @@ export async function scheduleNativeRecurring(
           title,
           body,
           channelId: soundOn ? 'mdmi_channel' : 'mdmi_channel_silent',
+          isExactNotification: false,
+          isExactMandatory: false,
           schedule: {
             at: nextDate,
-            repeats: true,
             allowWhileIdle: true,
           },
           smallIcon: 'ic_stat_mdmi_logo',
@@ -955,7 +1026,7 @@ export async function scheduleNativeRecurring(
   }
 }
 
-/** Cancels a native hardware scheduled notification */
+/** Cancels a native scheduled notification */
 export async function cancelNativeSchedule(scheduleId: string): Promise<boolean> {
   if (typeof window === 'undefined' || !Capacitor.isNativePlatform()) {
     return false;
@@ -973,9 +1044,8 @@ export async function cancelNativeSchedule(scheduleId: string): Promise<boolean>
 }
 
 /**
- * Synchronizes ALL active schedules, timer triggers, and automatic ministry rules
- * directly into Android's native hardware AlarmManager.
- * Guarantees that ALL prayer watches, alarms, and streak reminders fire when app is closed.
+ * Synchronizes active schedules and automatic ministry rules into Capacitor LocalNotifications
+ * ONLY when notification permission is already granted (never forces prompts or exact alarms).
  */
 export async function syncAllSchedulesToNative(
   schedules: any[],
@@ -986,9 +1056,14 @@ export async function syncAllSchedulesToNative(
   }
 
   try {
+    const perm = await LocalNotifications.checkPermissions();
+    if (perm.display !== 'granted') {
+      return;
+    }
+
     await ensureNotificationChannels();
 
-    // 1. Process custom schedules
+    // 1. Process active schedules
     for (const item of schedules) {
       if (!item || !item.enabled || item.status === 'paused' || item.status === 'completed') {
         continue;
@@ -1018,13 +1093,15 @@ export async function syncAllSchedulesToNative(
       }
     }
 
-    // 2. Process default automatic rules (Noonday Watch, Streak Alert, Midnight Hour, Sabbath)
+    // 2. Process default automatic rules only if NOT already represented in schedules
     if (defaultAutoRules && defaultAutoRules.length > 0) {
       for (const rule of defaultAutoRules) {
         if (!rule.recurrence) continue;
         const ruleId = `auto_rule_${rule.autoEventType || rule.type}`;
-        const existing = schedules.find((s) => s.autoEventType === rule.autoEventType || s.id === ruleId);
-        if (existing && !existing.enabled) continue;
+        const existing = schedules.find(
+          (s) => s.autoEventType === rule.autoEventType || s.id === ruleId
+        );
+        if (existing) continue;
 
         await scheduleNativeRecurring(ruleId, rule.title, rule.body, rule.recurrence, {
           scheduleId: ruleId,
@@ -1033,8 +1110,6 @@ export async function syncAllSchedulesToNative(
         }).catch(() => {});
       }
     }
-
-    console.info('All active schedules & automatic rules synced to Android AlarmManager');
   } catch (err) {
     console.warn('syncAllSchedulesToNative error:', err);
   }

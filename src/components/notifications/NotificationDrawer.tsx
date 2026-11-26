@@ -155,7 +155,7 @@ export const NotificationDrawer: React.FC = () => {
             <div className="w-8 h-8 rounded-xl bg-[#5E72E4]/10 dark:bg-[#5E72E4]/20 text-[#5E72E4] dark:text-[#889af7] flex items-center justify-center font-bold shrink-0">
               <Bell className="w-4 h-4" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm sm:text-base font-extrabold text-neutral-950 dark:text-white leading-none">
                   Notifications
@@ -167,7 +167,7 @@ export const NotificationDrawer: React.FC = () => {
                 )}
               </div>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400 font-medium truncate mt-0.5">
-                Spiritual alerts &amp; announcements
+                Your personal discipleship inbox
               </p>
             </div>
           </div>
@@ -336,10 +336,15 @@ export const NotificationDrawer: React.FC = () => {
 
                   {/* Content */}
                   <div className="flex-1 min-w-0 space-y-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[9px] font-extrabold uppercase tracking-wider text-[#5E72E4] dark:text-[#889af7]">
                         {notif.type.toUpperCase()}
                       </span>
+                      {notif.isPersonal && (
+                        <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold uppercase bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                          Personal
+                        </span>
+                      )}
                       <span className="text-neutral-300 dark:text-neutral-700">•</span>
                       <span className="text-[10px] text-neutral-400 dark:text-neutral-500 flex items-center gap-0.5 font-medium">
                         <Clock className="w-2.5 h-2.5" />
@@ -357,7 +362,7 @@ export const NotificationDrawer: React.FC = () => {
                       </p>
                     )}
 
-                    <div className="pt-0.5 flex items-center gap-1.5">
+                    <div className="pt-0.5 flex items-center gap-1.5 flex-wrap">
                       {resolvedLabel ? (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded-md">
                           <Check className="w-2.5 h-2.5" />
@@ -404,10 +409,10 @@ export const NotificationDrawer: React.FC = () => {
                         e.stopPropagation();
                         archiveNotification(notif.id, true);
                       }}
-                      className="p-1 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                      className="p-1.5 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors cursor-pointer sm:opacity-0 sm:group-hover:opacity-100"
                       title="Archive alert"
                     >
-                      <Archive className="w-3 h-3" />
+                      <Archive className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>

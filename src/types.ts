@@ -30,6 +30,9 @@ export interface UserProfile {
     fellowship: boolean;
     broadcasts: boolean;
   };
+  notificationGroup?: NotificationAudienceGroup;
+  lastActiveAt?: string | null;
+  inboxWatermarkAt?: string | null;
   createdAt: string;
 }
 
@@ -94,6 +97,16 @@ export interface Comment {
   reportedBy: string[];
 }
 
+export type NotificationAudienceGroup =
+  | 'all'
+  | 'verified'
+  | 'unverified'
+  | 'new_disciples'
+  | 'active_readers'
+  | 'admins'
+  | 'specific_users'
+  | 'personal';
+
 export interface AppNotification {
   id: string;
   title: string;
@@ -103,6 +116,13 @@ export interface AppNotification {
   createdAt: string;
   createdBy?: string;
   read?: boolean;
+  targetGroup?: NotificationAudienceGroup;
+  targetUserIds?: string[];
+  targetUserId?: string;
+  expiresAt?: string | null;
+  ttlHours?: number;
+  sourceScheduleId?: string;
+  isPersonal?: boolean;
 }
 
 export type NotificationTriggerType = 'timer' | 'scheduled_time' | 'recurring' | 'auto_event';
@@ -120,10 +140,16 @@ export interface NotificationRecurrenceRule {
 export type AutoNotificationEventType =
   | 'new_devotional'
   | 'streak_reminder'
+  | 'streak_milestone'
   | 'prayer_fellowship'
   | 'sabbath_service'
   | 'midday_watch'
-  | 'midnight_hour';
+  | 'midnight_hour'
+  | 'morning_manna'
+  | 'evening_watch'
+  | 'midday_pause'
+  | 'community_prayer'
+  | 'custom_event';
 
 export interface NotificationSchedule {
   id: string;
@@ -136,8 +162,11 @@ export interface NotificationSchedule {
   scheduledAt?: string | null; // ISO string when timer fires
   delayMinutes?: number; // configured delay e.g. 5, 15, 60
   recurrence?: NotificationRecurrenceRule;
-  autoEventType?: AutoNotificationEventType;
+  autoEventType?: AutoNotificationEventType | string;
   devotionalId?: string | null;
+  targetGroup?: NotificationAudienceGroup;
+  targetUserIds?: string[];
+  ttlHours?: number;
   lastTriggeredAt?: string | null;
   nextTriggerAt?: string | null;
   triggerCount: number;

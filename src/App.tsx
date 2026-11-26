@@ -173,26 +173,20 @@ export default function App() {
       }).catch(() => {});
 
       // 2. Rigorous background & minimized lifecycle management:
-      // When app resumes from background or screen is unlocked, catch up on broadcasts immediately
+      // When app resumes from background or screen is unlocked, catch up on broadcasts & retry queues
       CapApp.addListener('appStateChange', ({ isActive }) => {
         if (isActive) {
           useNotificationStore.getState().checkAndSyncPermissions().catch(() => {});
           useNotificationStore.getState().retryPendingDeliveries().catch(() => {});
+          useNotificationStore.getState().flushOutgoingQueue().catch(() => {});
         }
       }).then((handle) => {
         appStateListener = handle;
       }).catch(() => {});
 
-      // Daily morning offline alarm check via Capacitor LocalNotifications
+      // Daily morning offline check via Capacitor LocalNotifications (silent check — never loop OS settings prompt)
       LocalNotifications.checkPermissions().then((status) => {
-        if (status.display !== 'granted') {
-          LocalNotifications.requestPermissions().then((res) => {
-            if (res.display === 'granted') {
-              const savedTime = localStorage.getItem('mdmi_notification_reminder_time') || '07:00';
-              scheduleNativeDailyReminder(savedTime).catch(() => {});
-            }
-          }).catch(() => {});
-        } else {
+        if (status.display === 'granted') {
           const savedTime = localStorage.getItem('mdmi_notification_reminder_time') || '07:00';
           scheduleNativeDailyReminder(savedTime).catch(() => {});
         }
@@ -232,8 +226,13 @@ export default function App() {
         }
       }
     };
+    const handleOnlineReconnect = () => {
+      useNotificationStore.getState().flushOutgoingQueue().catch(() => {});
+      useNotificationStore.getState().retryPendingDeliveries().catch(() => {});
+    };
     if (typeof window !== 'undefined') {
       window.addEventListener('message', handleWindowMessage);
+      window.addEventListener('online', handleOnlineReconnect);
     }
 
     return () => {
@@ -242,6 +241,7 @@ export default function App() {
       appStateListener?.remove?.();
       if (typeof window !== 'undefined') {
         window.removeEventListener('message', handleWindowMessage);
+        window.removeEventListener('online', handleOnlineReconnect);
       }
     };
   }, [initAuth, initializeDevotionals, initializeLayout, initializeNotifications, setActiveDevotionalId, setActiveTab]);
@@ -305,13 +305,24 @@ export default function App() {
     };
   }, []);
 
-  // Connect user subcollections when authenticated
+  // Connect user subcollections & isolated per-user notification group when authenticated or switched
   useEffect(() => {
     if (user?.uid) {
       initializeJournal(user.uid);
       initializeBookmarks(user.uid);
     }
-  }, [user?.uid, initializeJournal, initializeBookmarks]);
+    useNotificationStore.getState().bindUserContext(user);
+  }, [
+    user?.uid,
+    user?.isAnonymous,
+    user?.emailVerified,
+    user?.role,
+    user?.streakCount,
+    user?.completedDevotionalsCount,
+    user?.notificationGroup,
+    initializeJournal,
+    initializeBookmarks,
+  ]);
 
   // Guard admin tab from unauthorized access
   useEffect(() => {

@@ -116,6 +116,16 @@ service cloud.firestore {
       match /readingHistory/{logId} {
         allow read, write: if isOwner(uid) || isAdmin() || isBootstrappedAdmin();
       }
+
+      // Per-User Individual Notification Inbox (Private targeted notifications, milestones, personal alerts)
+      match /notifications/{notificationId} {
+        allow read, write: if isOwner(uid) || isAdmin() || isBootstrappedAdmin();
+      }
+
+      // Per-User Notification Group & Read/Archive/Watermark Metadata
+      match /notificationMeta/{docId} {
+        allow read, write: if isOwner(uid) || isAdmin() || isBootstrappedAdmin();
+      }
     }
 
     // ==========================================

@@ -155,7 +155,7 @@ export const NotificationsScreen: React.FC = () => {
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-base sm:text-lg font-extrabold text-neutral-950 dark:text-white tracking-tight leading-none">
                 Notifications
@@ -167,7 +167,7 @@ export const NotificationsScreen: React.FC = () => {
               )}
             </div>
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400 font-medium truncate mt-0.5">
-              Spiritual announcements &amp; daily reminders
+              Personal inbox &amp; relevant ministry alerts
             </p>
           </div>
         </div>
@@ -359,10 +359,15 @@ export const NotificationsScreen: React.FC = () => {
                 {/* Center: Content Body */}
                 <div className="flex-1 min-w-0 space-y-1">
                   {/* Timestamp & Category */}
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#5E72E4] dark:text-[#889af7]">
                       {notif.type.toUpperCase()}
                     </span>
+                    {notif.isPersonal && (
+                      <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold uppercase bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                        Personal
+                      </span>
+                    )}
                     <span className="text-neutral-300 dark:text-neutral-700">•</span>
                     <span className="text-[11px] text-neutral-400 dark:text-neutral-500 flex items-center gap-1 font-medium">
                       <Clock className="w-3 h-3" />
@@ -382,7 +387,7 @@ export const NotificationsScreen: React.FC = () => {
                   )}
 
                   {/* Resolved Action Notice or Quick Inline Action */}
-                  <div className="pt-1 flex items-center gap-2">
+                  <div className="pt-1 flex items-center gap-2 flex-wrap">
                     {resolvedLabel ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md">
                         <Check className="w-3 h-3" />
@@ -429,7 +434,7 @@ export const NotificationsScreen: React.FC = () => {
                       e.stopPropagation();
                       archiveNotification(notif.id, true);
                     }}
-                    className="p-1 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                    className="p-1.5 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors cursor-pointer sm:opacity-0 sm:group-hover:opacity-100"
                     title="Archive alert"
                     aria-label="Archive alert"
                   >

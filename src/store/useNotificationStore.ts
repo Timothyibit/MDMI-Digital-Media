@@ -4,6 +4,8 @@ import {
   NotificationSchedule,
   NotificationRecurrenceRule,
   AutoNotificationEventType,
+  NotificationAudienceGroup,
+  UserProfile,
 } from '../types';
 import {
   db,
@@ -13,9 +15,7 @@ import {
   orderBy,
   limit,
   onSnapshot,
-  addDoc,
   setDoc,
-  updateDoc,
   deleteDoc,
   getDocs,
   serverTimestamp,
@@ -27,7 +27,6 @@ import {
   detectPlatform,
   PlatformType,
   syncDeviceRegistration,
-  triggerBackendTestPush,
   registerServiceWorker,
   playNotificationSound,
   syncScheduleToBackend,
@@ -41,10 +40,14 @@ import {
   checkAndSyncNotificationPermission,
   testDeviceNotificationDelivery,
   setNotificationSoundEnabled,
-  isNotificationSoundEnabled,
   getApiBaseUrl,
+  fetchWithTimeout,
 } from '../services/notificationService';
-export { playNotificationSound, isNotificationSoundEnabled, setNotificationSoundEnabled } from '../services/notificationService';
+export {
+  playNotificationSound,
+  isNotificationSoundEnabled,
+  setNotificationSoundEnabled,
+} from '../services/notificationService';
 import {
   computeNextRecurrence,
   DEFAULT_AUTOMATIC_RULES,
@@ -53,9 +56,12 @@ import {
 
 export interface NotificationStoreState {
   notifications: AppNotification[];
+  allGlobalBroadcasts: AppNotification[];
   schedules: NotificationSchedule[];
   archivedIds: string[];
-  resolvedActions: Record<string, string>; // notificationId -> actionLabel/resolvedText
+  deletedIds: string[];
+  readIds: string[];
+  resolvedActions: Record<string, string>;
   unreadCount: number;
   isOpen: boolean;
   permission: NotificationPermission;
@@ -71,7 +77,14 @@ export interface NotificationStoreState {
     broadcast: boolean;
   };
   selectedNotificationDetail: AppNotification | null;
+  activeUid: string;
+  userGroups: string[];
+  outgoingQueueCount: number;
+
   initializeNotifications: () => () => void;
+  bindUserContext: (profile: UserProfile | null) => void;
+  flushOutgoingQueue: () => Promise<number>;
+
   openDrawer: () => void;
   closeDrawer: () => void;
   toggleSoundEnabled: (val?: boolean) => void;
@@ -95,12 +108,19 @@ export interface NotificationStoreState {
   clearTestNotifications: () => Promise<{ success: boolean; clearedCount: number }>;
   maxStoredAmount: number;
   setMaxStoredAmount: (max: number) => void;
-  pruneOldNotifications: (customLimit?: number) => Promise<{ success: boolean; prunedCount: number; preservedCount: number }>;
+  pruneOldNotifications: (
+    customLimit?: number
+  ) => Promise<{ success: boolean; prunedCount: number; preservedCount: number }>;
   deleteNotification: (id: string) => Promise<{ success: boolean }>;
+  adminDeleteBroadcast: (id: string) => Promise<{ success: boolean }>;
   clearAllBroadcastHistory: () => Promise<{ success: boolean; clearedCount: number }>;
   broadcastNotification: (
-    data: Omit<AppNotification, 'id' | 'createdAt'>
-  ) => Promise<{ success: boolean; error?: string }>;
+    data: Omit<AppNotification, 'id' | 'createdAt'> & { id?: string }
+  ) => Promise<{ success: boolean; queuedOffline?: boolean; error?: string }>;
+  addPersonalNotification: (
+    uid: string,
+    data: Omit<AppNotification, 'id' | 'createdAt'> & { id?: string }
+  ) => Promise<{ success: boolean }>;
 
   // Guaranteed Device Notification Delivery & Diagnostics
   pendingDeliveriesCount: number;
@@ -118,6 +138,9 @@ export interface NotificationStoreState {
     delayMinutes: number;
     scheduledAt?: string;
     devotionalId?: string;
+    targetGroup?: NotificationAudienceGroup;
+    targetUserIds?: string[];
+    ttlHours?: number;
     createdBy?: string;
   }) => Promise<{ success: boolean; id?: string }>;
 
@@ -127,6 +150,9 @@ export interface NotificationStoreState {
     type?: AppNotification['type'];
     recurrence: NotificationRecurrenceRule;
     devotionalId?: string;
+    targetGroup?: NotificationAudienceGroup;
+    targetUserIds?: string[];
+    ttlHours?: number;
     createdBy?: string;
   }) => Promise<{ success: boolean; id?: string }>;
 
@@ -137,6 +163,8 @@ export interface NotificationStoreState {
     type?: AppNotification['type'];
     timeOfDay?: string;
     enabled?: boolean;
+    targetGroup?: NotificationAudienceGroup;
+    ttlHours?: number;
     createdBy?: string;
   }) => Promise<{ success: boolean; id?: string }>;
 
@@ -145,14 +173,27 @@ export interface NotificationStoreState {
   toggleScheduleEnabled: (id: string, enabled: boolean) => Promise<{ success: boolean }>;
   fireScheduleNow: (id: string) => Promise<{ success: boolean }>;
   triggerAutoNotification: (
-    eventType: AutoNotificationEventType,
-    context?: { title?: string; scripture?: string; streak?: number; name?: string; devotionalId?: string }
+    eventType: AutoNotificationEventType | string,
+    context?: {
+      title?: string;
+      scripture?: string;
+      streak?: number;
+      name?: string;
+      devotionalId?: string;
+      uid?: string;
+    }
   ) => Promise<{ success: boolean }>;
 }
 
-const STORAGE_KEY_READ_IDS = 'mdmi_read_notification_ids';
-const STORAGE_KEY_ARCHIVED_IDS = 'mdmi_archived_notification_ids';
-const STORAGE_KEY_RESOLVED_ACTIONS = 'mdmi_notification_resolved_actions';
+const STORAGE_KEY_READ_IDS_BASE = 'mdmi_read_notification_ids';
+const STORAGE_KEY_ARCHIVED_IDS_BASE = 'mdmi_archived_notification_ids';
+const STORAGE_KEY_DELETED_IDS_BASE = 'mdmi_deleted_notification_ids';
+const STORAGE_KEY_RESOLVED_ACTIONS_BASE = 'mdmi_notification_resolved_actions';
+const STORAGE_KEY_JOIN_WATERMARK_BASE = 'mdmi_notif_join_watermark';
+const STORAGE_KEY_DORMANCY_CUTOFF_BASE = 'mdmi_notif_dormancy_cutoff';
+const STORAGE_KEY_LAST_ACTIVE_BASE = 'mdmi_notif_last_active_at';
+const STORAGE_KEY_PERSONAL_CACHE_BASE = 'mdmi_personal_notifications_cache';
+
 const STORAGE_KEY_SCHEDULES = 'mdmi_notification_schedules_cache';
 const STORAGE_KEY_SOUND_ENABLED = 'mdmi_notif_sound_enabled';
 const STORAGE_KEY_AUTOREAD = 'mdmi_notif_autoread';
@@ -162,12 +203,16 @@ const STORAGE_KEY_NOTIFICATIONS_CACHE = 'mdmi_notifications_cache';
 const STORAGE_KEY_MAX_AMOUNT = 'mdmi_notification_max_amount';
 const STORAGE_KEY_DELIVERED_IDS = 'mdmi_delivered_notif_ids';
 const STORAGE_KEY_PENDING_QUEUE = 'mdmi_pending_delivery_queue';
+const STORAGE_KEY_OUTGOING_BROADCASTS = 'mdmi_outgoing_broadcasts';
 const STORAGE_KEY_FIRST_INSTALLED_AT = 'mdmi_first_installed_at';
-const STORAGE_KEY_LAST_ACTIVE_AT = 'mdmi_last_active_at';
-export const DEFAULT_MAX_NOTIFICATIONS = 30;
 
-// Maximum age in hours for a notification to pop up on user's device screen upon resumption (24 hours)
+export const DEFAULT_MAX_NOTIFICATIONS = 30;
 const MAX_POPUP_ALERT_AGE_HOURS = 24;
+const DORMANCY_THRESHOLD_MS = 24 * 60 * 60 * 1000;
+
+function scopedKey(base: string, uid: string): string {
+  return `${base}_u_${uid || 'guest'}`;
+}
 
 export function getOrSetFirstInstalledAt(): number {
   if (typeof window === 'undefined') return Date.now();
@@ -185,22 +230,22 @@ export function getOrSetFirstInstalledAt(): number {
   }
 }
 
-export function getLastActiveAt(): number {
-  if (typeof window === 'undefined') return Date.now();
+function getStoredNumber(key: string): number | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_LAST_ACTIVE_AT);
-    if (raw) {
-      const parsed = parseInt(raw, 10);
-      if (!isNaN(parsed) && parsed > 0) return parsed;
-    }
-  } catch {}
-  return Date.now();
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const n = parseInt(raw, 10);
+    return isNaN(n) || n <= 0 ? null : n;
+  } catch {
+    return null;
+  }
 }
 
-export function updateLastActiveAt(): void {
+function saveStoredNumber(key: string, val: number) {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY_LAST_ACTIVE_AT, Date.now().toString());
+    localStorage.setItem(key, String(val));
   } catch {}
 }
 
@@ -209,9 +254,153 @@ export interface PendingBroadcastDelivery {
   title: string;
   body: string;
   devotionalId?: string;
+  type?: AppNotification['type'];
   createdAt: string;
   attempts: number;
   lastAttemptAt?: number;
+}
+
+interface OutgoingBroadcastItem {
+  id: string;
+  collectionPath: string;
+  payload: Record<string, any>;
+  serverPayload: Record<string, any>;
+  createdAt: string;
+}
+
+function getStoredArray(key: string): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredArray(key: string, items: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify(items));
+  } catch {}
+}
+
+function getStoredRecord(key: string): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStoredRecord(key: string, data: Record<string, string>) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {}
+}
+
+function getStoredBoolean(key: string, defaultValue: boolean): boolean {
+  if (typeof window === 'undefined') return defaultValue;
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return defaultValue;
+    return raw === 'true';
+  } catch {
+    return defaultValue;
+  }
+}
+
+function getStoredString(key: string, defaultValue: string): string {
+  if (typeof window === 'undefined') return defaultValue;
+  try {
+    return localStorage.getItem(key) || defaultValue;
+  } catch {
+    return defaultValue;
+  }
+}
+
+function getStoredMaxAmount(): number {
+  const n = getStoredNumber(STORAGE_KEY_MAX_AMOUNT);
+  return n ? Math.max(5, Math.min(200, n)) : DEFAULT_MAX_NOTIFICATIONS;
+}
+
+function getStoredCategories(): {
+  devotional: boolean;
+  prayer: boolean;
+  fellowship: boolean;
+  broadcast: boolean;
+} {
+  if (typeof window === 'undefined') {
+    return { devotional: true, prayer: true, fellowship: true, broadcast: true };
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CATEGORIES);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { devotional: true, prayer: true, fellowship: true, broadcast: true };
+}
+
+function getStoredSchedules(): NotificationSchedule[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SCHEDULES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredSchedules(schedules: NotificationSchedule[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY_SCHEDULES, JSON.stringify(schedules));
+  } catch {}
+}
+
+function getStoredNotifications(): AppNotification[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_NOTIFICATIONS_CACHE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item) => item && item.id && !isTestNotificationItem(item));
+    }
+  } catch {}
+  return [];
+}
+
+function saveStoredNotifications(notifications: AppNotification[], key = STORAGE_KEY_NOTIFICATIONS_CACHE) {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = notifications.filter((item) => item && item.id && !isTestNotificationItem(item));
+    localStorage.setItem(key, JSON.stringify(clean));
+  } catch {}
+}
+
+function getOutgoingQueue(): OutgoingBroadcastItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_OUTGOING_BROADCASTS);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOutgoingQueue(items: OutgoingBroadcastItem[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY_OUTGOING_BROADCASTS, JSON.stringify(items.slice(-50)));
+  } catch {}
 }
 
 export function getStoredDeliveredIds(): Set<string> {
@@ -228,6 +417,7 @@ export function recordDeliveredId(id: string) {
 }
 
 export function getStoredPendingQueue(): PendingBroadcastDelivery[] {
+  if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PENDING_QUEUE);
     if (!raw) return [];
@@ -239,11 +429,10 @@ export function getStoredPendingQueue(): PendingBroadcastDelivery[] {
 }
 
 export function saveStoredPendingQueue(queue: PendingBroadcastDelivery[]) {
+  if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(STORAGE_KEY_PENDING_QUEUE, JSON.stringify(queue));
-  } catch {
-    // ignore
-  }
+  } catch {}
 }
 
 export async function flushPendingDeliveries(): Promise<{ delivered: number; remaining: number }> {
@@ -262,7 +451,6 @@ export async function flushPendingDeliveries(): Promise<{ delivered: number; rem
       continue;
     }
 
-    // Drop stale items older than 24 hours silently without popping up
     const itemCreatedTime = new Date(item.createdAt).getTime();
     if (now - itemCreatedTime > MAX_POPUP_ALERT_AGE_HOURS * 60 * 60 * 1000) {
       recordDeliveredId(item.id);
@@ -277,11 +465,11 @@ export async function flushPendingDeliveries(): Promise<{ delivered: number; rem
           id: item.id,
           notificationId: item.id,
           devotionalId: item.devotionalId,
-          type: 'broadcast',
+          type: item.type || 'broadcast',
           title: item.title,
           body: item.body,
         },
-        playSound: false, // Critical: Background flush must NEVER trigger recurring audio chime
+        playSound: false,
       });
 
       if (success) {
@@ -307,139 +495,13 @@ export async function flushPendingDeliveries(): Promise<{ delivered: number; rem
   return { delivered: deliveredCount, remaining: nextQueue.length };
 }
 
-function getStoredNotifications(): AppNotification[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_NOTIFICATIONS_CACHE);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item) => item && item.id && !isTestNotificationItem(item));
-    }
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
-function saveStoredNotifications(notifications: AppNotification[]) {
-  try {
-    const clean = notifications.filter((item) => item && item.id && !isTestNotificationItem(item));
-    localStorage.setItem(STORAGE_KEY_NOTIFICATIONS_CACHE, JSON.stringify(clean));
-  } catch {
-    // ignore
-  }
-}
-
-function getStoredMaxAmount(): number {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_MAX_AMOUNT);
-    if (raw) {
-      const parsed = parseInt(raw, 10);
-      if (!isNaN(parsed) && parsed > 0) return parsed;
-    }
-  } catch {
-    // ignore
-  }
-  return DEFAULT_MAX_NOTIFICATIONS;
-}
-
-function getStoredCategories(): {
-  devotional: boolean;
-  prayer: boolean;
-  fellowship: boolean;
-  broadcast: boolean;
-} {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_CATEGORIES);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    // ignore
-  }
-  return {
-    devotional: true,
-    prayer: true,
-    fellowship: true,
-    broadcast: true,
-  };
-}
-
-function getStoredBoolean(key: string, defaultValue: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key);
-    if (raw === null) return defaultValue;
-    return raw === 'true';
-  } catch {
-    return defaultValue;
-  }
-}
-
-function getStoredString(key: string, defaultValue: string): string {
-  try {
-    return localStorage.getItem(key) || defaultValue;
-  } catch {
-    return defaultValue;
-  }
-}
-
-function getStoredArray(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveStoredArray(key: string, items: string[]) {
-  try {
-    localStorage.setItem(key, JSON.stringify(items));
-  } catch {
-    // ignore
-  }
-}
-
-function getStoredRecord(key: string): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveStoredRecord(key: string, data: Record<string, string>) {
-  try {
-    localStorage.setItem(key, JSON.stringify(data));
-  } catch {
-    // ignore
-  }
-}
-
-function getStoredSchedules(): NotificationSchedule[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_SCHEDULES);
-    if (!raw) return [];
-    return JSON.parse(raw);
-  } catch {
-    return [];
-  }
-}
-
-function saveStoredSchedules(schedules: NotificationSchedule[]) {
-  try {
-    localStorage.setItem(STORAGE_KEY_SCHEDULES, JSON.stringify(schedules));
-  } catch {
-    // ignore
-  }
-}
-
 export function deduplicateNotifications(items: AppNotification[]): AppNotification[] {
   const seenId = new Set<string>();
   const result: AppNotification[] = [];
 
   for (const n of items) {
     if (!n || !n.id || seenId.has(n.id)) continue;
-    if (isTestNotificationItem(n)) continue; // Never include test notifications
+    if (isTestNotificationItem(n)) continue;
     seenId.add(n.id);
     result.push(n);
   }
@@ -474,1085 +536,1459 @@ export function isTestNotificationItem(n: AppNotification): boolean {
   );
 }
 
+/** Race any Firestore write against a timeout so UI never hangs indefinitely on slow networks */
+async function withNetworkTimeout<T>(promise: Promise<T>, ms = 6000): Promise<{ ok: boolean; value?: T }> {
+  try {
+    const val = await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('network_timeout')), ms)),
+    ]);
+    return { ok: true, value: val };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Derive individual group memberships for a disciple */
+export function computeUserGroups(profile: UserProfile | null): string[] {
+  const groups = new Set<string>(['all']);
+  if (!profile) return Array.from(groups);
+
+  if (profile.emailVerified) {
+    groups.add('verified');
+  } else if (!profile.isAnonymous) {
+    groups.add('unverified');
+  }
+
+  if (profile.role === 'admin') {
+    groups.add('admins');
+  }
+
+  const createdMs = profile.createdAt ? Date.parse(profile.createdAt) : NaN;
+  if (!isNaN(createdMs) && Date.now() - createdMs <= 14 * 24 * 60 * 60 * 1000) {
+    groups.add('new_disciples');
+  }
+
+  if ((profile.streakCount || 0) >= 3 || (profile.completedDevotionalsCount || 0) >= 1) {
+    groups.add('active_readers');
+  }
+
+  if (profile.notificationGroup && profile.notificationGroup !== 'all') {
+    groups.add(profile.notificationGroup);
+  }
+
+  return Array.from(groups);
+}
+
+function isCategoryAllowed(
+  type: AppNotification['type'],
+  prefs: { devotional: boolean; prayer: boolean; fellowship: boolean; broadcast: boolean }
+): boolean {
+  if (type === 'devotional' || type === 'daily' || type === 'study') return prefs.devotional !== false;
+  if (type === 'prayer') return prefs.prayer !== false;
+  if (type === 'fellowship' || type === 'comment') return prefs.fellowship !== false;
+  return prefs.broadcast !== false;
+}
+
+// Module-level store caches & subscription handles
+let rawGlobalBroadcastsCache: AppNotification[] = [];
+let rawPersonalNotificationsCache: AppNotification[] = [];
+let currentUserContext: UserProfile | null = null;
+let currentJoinWatermarkMs = getOrSetFirstInstalledAt() - 5 * 60 * 1000;
+let currentDormancyCutoffMs = 0;
+
+let personalSubUnsub: (() => void) | null = null;
+let metaSubUnsub: (() => void) | null = null;
 let notifStorageListenerAttached = false;
 let globalTickerInterval: any = null;
+let metaSyncTimer: any = null;
 
 export const useNotificationStore = create<NotificationStoreState>((set, get) => {
-  // Cross-tab real-time storage synchronization
+  const recomputeUserInbox = () => {
+    const uid = get().activeUid || 'guest';
+    const userGroups = get().userGroups || ['all'];
+    const readSet = new Set(get().readIds);
+    const archivedSet = new Set(get().archivedIds);
+    const deletedSet = new Set(get().deletedIds);
+    const catPrefs = get().categoryPreferences;
+    const now = Date.now();
+
+    const matchesUser = (n: AppNotification, isPersonalItem: boolean): boolean => {
+      if (!n || !n.id || isTestNotificationItem(n)) return false;
+      if (deletedSet.has(n.id)) return false;
+
+      // Expiration filter
+      if (n.expiresAt) {
+        const expMs = Date.parse(n.expiresAt);
+        if (!isNaN(expMs) && expMs <= now) return false;
+      }
+
+      if (isPersonalItem || n.isPersonal || n.targetUserId === uid) {
+        if (n.targetUserId && n.targetUserId !== uid) return false;
+        return true;
+      }
+
+      // Specific user targeting filter
+      if (n.targetUserIds && n.targetUserIds.length > 0 && !n.targetUserIds.includes(uid)) {
+        return false;
+      }
+
+      // Individual audience group targeting filter
+      const grp = n.targetGroup || 'all';
+      if (grp !== 'all' && grp !== 'personal' && !userGroups.includes(grp)) {
+        return false;
+      }
+
+      // Category opt-out filter
+      if (!isCategoryAllowed(n.type, catPrefs)) {
+        return false;
+      }
+
+      const createdMs = Date.parse(n.createdAt);
+      const isAlreadyRead = readSet.has(n.id) || Boolean(n.read);
+
+      // New user rule: exclude notifications created before the user joined/installed
+      if (!isNaN(createdMs) && createdMs < currentJoinWatermarkMs) {
+        return false;
+      }
+
+      // Dormant/inactive user rule: exclude UNREAD broadcasts from before dormancy cutoff (older than 24h while inactive)
+      if (!isAlreadyRead && currentDormancyCutoffMs > 0 && !isNaN(createdMs) && createdMs < currentDormancyCutoffMs) {
+        return false;
+      }
+
+      return true;
+    };
+
+    const filteredPersonal = rawPersonalNotificationsCache
+      .filter((n) => matchesUser(n, true))
+      .map((n) => ({
+        ...n,
+        isPersonal: true,
+        read: readSet.has(n.id) || Boolean(n.read),
+      }));
+
+    const filteredGlobal = rawGlobalBroadcastsCache
+      .filter((n) => matchesUser(n, false))
+      .map((n) => ({
+        ...n,
+        read: readSet.has(n.id),
+      }));
+
+    const combined = deduplicateNotifications([...filteredPersonal, ...filteredGlobal]);
+    combined.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const maxAmount = Math.max(get().maxStoredAmount || DEFAULT_MAX_NOTIFICATIONS, 100);
+    const sliced = combined.slice(0, maxAmount);
+    saveStoredNotifications(sliced, scopedKey(STORAGE_KEY_NOTIFICATIONS_CACHE, uid));
+
+    const unread = sliced.filter((n) => !n.read && !archivedSet.has(n.id)).length;
+    set({
+      notifications: sliced,
+      unreadCount: unread,
+      allGlobalBroadcasts: deduplicateNotifications(rawGlobalBroadcastsCache).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      ),
+    });
+  };
+
+  const persistUserMetaToFirestore = (uid: string) => {
+    if (!uid || uid === 'guest' || uid.startsWith('guest_')) return;
+    if (metaSyncTimer) clearTimeout(metaSyncTimer);
+    metaSyncTimer = setTimeout(() => {
+      const state = get();
+      const metaRef = doc(db, 'users', uid, 'notificationMeta', 'state');
+      setDoc(
+        metaRef,
+        {
+          readIds: state.readIds.slice(-300),
+          archivedIds: state.archivedIds.slice(-300),
+          deletedIds: state.deletedIds.slice(-300),
+          resolvedActions: state.resolvedActions,
+          userGroup: state.userGroups[state.userGroups.length - 1] || 'all',
+          joinWatermarkAt: new Date(currentJoinWatermarkMs).toISOString(),
+          dormancyClearedBeforeAt:
+            currentDormancyCutoffMs > 0 ? new Date(currentDormancyCutoffMs).toISOString() : null,
+          lastActiveAt: new Date().toISOString(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }, 350);
+  };
+
   if (typeof window !== 'undefined' && !notifStorageListenerAttached) {
     notifStorageListenerAttached = true;
     window.addEventListener('storage', (e) => {
-      if (e.key === STORAGE_KEY_READ_IDS && e.newValue) {
+      const uid = get().activeUid || 'guest';
+      if (e.key === scopedKey(STORAGE_KEY_READ_IDS_BASE, uid) && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
           if (Array.isArray(parsed)) {
-            const readSet = new Set(parsed);
-            const archivedSet = new Set(get().archivedIds);
-            const updated = get().notifications.map((n) => ({
-              ...n,
-              read: readSet.has(n.id),
-            }));
-            const unread = updated.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-            set({ notifications: updated, unreadCount: unread });
+            set({ readIds: parsed });
+            recomputeUserInbox();
           }
-        } catch {
-          // ignore
-        }
-      } else if (e.key === STORAGE_KEY_ARCHIVED_IDS && e.newValue) {
+        } catch {}
+      } else if (e.key === scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid) && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
           if (Array.isArray(parsed)) {
-            const archivedSet = new Set(parsed);
-            const unread = get().notifications.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-            set({ archivedIds: parsed, unreadCount: unread });
+            set({ archivedIds: parsed });
+            recomputeUserInbox();
           }
-        } catch {
-          // ignore
-        }
+        } catch {}
+      } else if (e.key === scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid) && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) {
+            set({ deletedIds: parsed });
+            recomputeUserInbox();
+          }
+        } catch {}
       } else if (e.key === STORAGE_KEY_CATEGORIES && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
           if (parsed && typeof parsed === 'object') {
             set({ categoryPreferences: parsed });
+            recomputeUserInbox();
           }
-        } catch {
-          // ignore
-        }
+        } catch {}
       }
     });
   }
 
+  const initialUid = 'guest';
+  const initialReadArr = getStoredArray(scopedKey(STORAGE_KEY_READ_IDS_BASE, initialUid));
+  const initialArchivedArr = getStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, initialUid));
+  const initialDeletedArr = getStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, initialUid));
   const initialCached = getStoredNotifications();
-  const initialReadSet = new Set(getStoredArray(STORAGE_KEY_READ_IDS));
-  const initialArchivedArr = getStoredArray(STORAGE_KEY_ARCHIVED_IDS);
-  const initialArchivedSet = new Set(initialArchivedArr);
-  const initialCleanNotifs = initialCached.map((n) => ({
-    ...n,
-    read: initialReadSet.has(n.id) || Boolean(n.read),
-  }));
-  const initialUnreadCount = initialCleanNotifs.filter(
-    (n) => !n.read && !initialArchivedSet.has(n.id)
-  ).length;
 
   return {
-  notifications: initialCleanNotifs,
-  schedules: getStoredSchedules(),
-  archivedIds: initialArchivedArr,
-  resolvedActions: getStoredRecord(STORAGE_KEY_RESOLVED_ACTIONS),
-  unreadCount: initialUnreadCount,
-  maxStoredAmount: getStoredMaxAmount(),
-  isOpen: false,
-  permission: getDeviceNotificationPermission(),
-  platform: detectPlatform(),
-  isLoading: false,
-  soundEnabled: getStoredBoolean(STORAGE_KEY_SOUND_ENABLED, true),
-  autoReadOnOpen: getStoredBoolean(STORAGE_KEY_AUTOREAD, false),
-  dailyReminderTime: getStoredString(STORAGE_KEY_REMINDER_TIME, '07:00'),
-  categoryPreferences: getStoredCategories(),
-  selectedNotificationDetail: null,
-  pendingDeliveriesCount: getStoredPendingQueue().length,
-  showTroubleshooterModal: false,
-  setShowTroubleshooterModal: (show: boolean) => set({ showTroubleshooterModal: show }),
+    notifications: initialCached,
+    allGlobalBroadcasts: initialCached,
+    schedules: getStoredSchedules(),
+    archivedIds: initialArchivedArr,
+    deletedIds: initialDeletedArr,
+    readIds: initialReadArr,
+    resolvedActions: getStoredRecord(scopedKey(STORAGE_KEY_RESOLVED_ACTIONS_BASE, initialUid)),
+    unreadCount: 0,
+    isOpen: false,
+    permission: getDeviceNotificationPermission(),
+    platform: detectPlatform(),
+    isLoading: false,
+    soundEnabled: getStoredBoolean(STORAGE_KEY_SOUND_ENABLED, true),
+    autoReadOnOpen: getStoredBoolean(STORAGE_KEY_AUTOREAD, false),
+    dailyReminderTime: getStoredString(STORAGE_KEY_REMINDER_TIME, '07:00'),
+    categoryPreferences: getStoredCategories(),
+    selectedNotificationDetail: null,
+    activeUid: initialUid,
+    userGroups: ['all'],
+    outgoingQueueCount: getOutgoingQueue().length,
+    maxStoredAmount: getStoredMaxAmount(),
+    pendingDeliveriesCount: getStoredPendingQueue().length,
+    showTroubleshooterModal: false,
+    setShowTroubleshooterModal: (show: boolean) => set({ showTroubleshooterModal: show }),
 
-  checkAndSyncPermissions: async () => {
-    const perm = await checkAndSyncNotificationPermission();
-    set({ permission: perm });
-    if (perm === 'granted') {
-      const res = await flushPendingDeliveries();
-      set({ pendingDeliveriesCount: res.remaining });
-    }
-    return perm;
-  },
+    bindUserContext: (profile: UserProfile | null) => {
+      const uid = profile?.uid || 'guest';
+      const groups = computeUserGroups(profile);
+      currentUserContext = profile;
 
-  retryPendingDeliveries: async () => {
-    const res = await flushPendingDeliveries();
-    set({ pendingDeliveriesCount: res.remaining });
-    return res;
-  },
-
-  testDeviceDelivery: async () => {
-    const res = await testDeviceNotificationDelivery();
-    if (!res.success && res.diagnostic) {
-      set({ showTroubleshooterModal: true });
-    }
-    return res;
-  },
-
-  setMaxStoredAmount: (max: number) => {
-    const val = Math.max(5, Math.min(200, max));
-    try {
-      localStorage.setItem(STORAGE_KEY_MAX_AMOUNT, String(val));
-    } catch {
-      // ignore
-    }
-    set({ maxStoredAmount: val });
-    get().pruneOldNotifications(val);
-  },
-
-  openDrawer: () => set({ isOpen: true }),
-  closeDrawer: () => set({ isOpen: false }),
-
-  toggleCategoryPreference: (category, val) => {
-    const current = get().categoryPreferences;
-    const nextVal = val !== undefined ? val : !current[category];
-    const updated = { ...current, [category]: nextVal };
-    try {
-      localStorage.setItem(STORAGE_KEY_CATEGORIES, JSON.stringify(updated));
-    } catch {
-      // ignore
-    }
-    set({ categoryPreferences: updated });
-  },
-
-  openNotificationDetail: (notifOrId) => {
-    if (!notifOrId) return;
-    if (typeof notifOrId === 'string') {
-      const found = get().notifications.find((n) => n.id === notifOrId) || null;
-      set({ selectedNotificationDetail: found });
-      if (found) {
-        get().markAsRead(found.id, true);
+      const primaryGroup =
+        profile?.notificationGroup ||
+        (profile?.role === 'admin'
+          ? 'admins'
+          : profile?.emailVerified
+          ? 'verified'
+          : 'all');
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('mdmi_user_notif_group', primaryGroup);
+        } catch {}
       }
-    } else {
-      set({ selectedNotificationDetail: notifOrId });
-      if (notifOrId && notifOrId.id) {
-        get().markAsRead(notifOrId.id, true);
+
+      const now = Date.now();
+      const firstInstalled = getOrSetFirstInstalledAt();
+      const userCreatedMs = profile?.createdAt ? Date.parse(profile.createdAt) : NaN;
+      const storedWatermark = getStoredNumber(scopedKey(STORAGE_KEY_JOIN_WATERMARK_BASE, uid));
+      const baseWatermark = !isNaN(userCreatedMs)
+        ? Math.max(userCreatedMs, firstInstalled) - 5 * 60 * 1000
+        : firstInstalled - 5 * 60 * 1000;
+      currentJoinWatermarkMs = storedWatermark
+        ? Math.max(storedWatermark, !isNaN(userCreatedMs) ? userCreatedMs - 5 * 60 * 1000 : storedWatermark)
+        : baseWatermark;
+      saveStoredNumber(scopedKey(STORAGE_KEY_JOIN_WATERMARK_BASE, uid), currentJoinWatermarkMs);
+
+      // Compute dormancy cutoff BEFORE overwriting lastActiveAt
+      const prevLastActive =
+        getStoredNumber(scopedKey(STORAGE_KEY_LAST_ACTIVE_BASE, uid)) ||
+        (profile?.lastActiveAt ? Date.parse(profile.lastActiveAt) : null);
+      const existingDormancy = getStoredNumber(scopedKey(STORAGE_KEY_DORMANCY_CUTOFF_BASE, uid)) || 0;
+
+      if (prevLastActive && !isNaN(prevLastActive) && now - prevLastActive > DORMANCY_THRESHOLD_MS) {
+        currentDormancyCutoffMs = Math.max(existingDormancy, now - DORMANCY_THRESHOLD_MS);
+        saveStoredNumber(scopedKey(STORAGE_KEY_DORMANCY_CUTOFF_BASE, uid), currentDormancyCutoffMs);
+      } else {
+        currentDormancyCutoffMs = existingDormancy;
       }
-    }
-  },
+      saveStoredNumber(scopedKey(STORAGE_KEY_LAST_ACTIVE_BASE, uid), now);
 
-  closeNotificationDetail: () => set({ selectedNotificationDetail: null }),
+      const readIds = getStoredArray(scopedKey(STORAGE_KEY_READ_IDS_BASE, uid));
+      const archivedIds = getStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid));
+      const deletedIds = getStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid));
+      const resolvedActions = getStoredRecord(scopedKey(STORAGE_KEY_RESOLVED_ACTIONS_BASE, uid));
 
-  archiveAllRead: () => {
-    const current = get().notifications;
-    const readIds = current.filter((n) => n.read).map((n) => n.id);
-    const existing = new Set(get().archivedIds);
-    readIds.forEach((id) => existing.add(id));
-    const nextArchived = Array.from(existing);
-    saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, nextArchived);
-    set({ archivedIds: nextArchived });
-  },
-
-  restoreAllArchived: () => {
-    try {
-      localStorage.removeItem(STORAGE_KEY_ARCHIVED_IDS);
-    } catch {
-      // ignore
-    }
-    set({ archivedIds: [] });
-  },
-
-  toggleSoundEnabled: (val) => {
-    const next = val !== undefined ? val : !get().soundEnabled;
-    try {
-      localStorage.setItem(STORAGE_KEY_SOUND_ENABLED, String(next));
-    } catch {
-      // ignore
-    }
-    setNotificationSoundEnabled(next);
-    set({ soundEnabled: next });
-    if (next) {
-      playNotificationSound(true); // Single user-interaction audio confirmation
-    }
-  },
-
-  toggleAutoReadOnOpen: (val) => {
-    const next = val !== undefined ? val : !get().autoReadOnOpen;
-    try {
-      localStorage.setItem(STORAGE_KEY_AUTOREAD, String(next));
-    } catch {
-      // ignore
-    }
-    set({ autoReadOnOpen: next });
-  },
-
-  setDailyReminderTime: (time) => {
-    try {
-      localStorage.setItem(STORAGE_KEY_REMINDER_TIME, time);
-      scheduleNativeDailyReminder(time).catch(() => {});
-    } catch {
-      // ignore
-    }
-    set({ dailyReminderTime: time });
-  },
-
-  clearArchivedNotifications: () => {
-    const archivedSet = new Set(get().archivedIds);
-    const updated = get().notifications.filter((n) => !archivedSet.has(n.id));
-    try {
-      localStorage.removeItem(STORAGE_KEY_ARCHIVED_IDS);
-    } catch {
-      // ignore
-    }
-    set({ archivedIds: [], notifications: updated });
-  },
-
-  requestPermission: async () => {
-    const perm = await requestDeviceNotificationPermission();
-    set({ permission: perm });
-    if (perm === 'granted') {
-      showDeviceNotification("Notifications Enabled", {
-        body: "You'll receive daily devotional alerts and ministry announcements.",
-      });
-      playNotificationSound();
-      const res = await flushPendingDeliveries();
-      set({ pendingDeliveriesCount: res.remaining });
-    } else if (perm === 'denied') {
-      set({ showTroubleshooterModal: true });
-    }
-    return perm;
-  },
-
-  markAsRead: (id: string, read = true) => {
-    const readIds = getStoredArray(STORAGE_KEY_READ_IDS);
-    let updatedReadIds: string[];
-    if (read) {
-      updatedReadIds = Array.from(new Set([...readIds, id]));
-    } else {
-      updatedReadIds = readIds.filter((item) => item !== id);
-    }
-    saveStoredArray(STORAGE_KEY_READ_IDS, updatedReadIds);
-
-    const current = get().notifications;
-    const updated = current.map((n) => (n.id === id ? { ...n, read } : n));
-    saveStoredNotifications(updated);
-
-    const archivedSet = new Set(get().archivedIds);
-    const unread = updated.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-    set({ notifications: updated, unreadCount: unread });
-
-    // Persist read state to Firestore doc if connected
-    try {
-      if (id && !id.startsWith('notif-')) {
-        updateDoc(doc(db, 'notifications', id), { read }).catch(() => {});
+      try {
+        const cachedPersonalRaw = localStorage.getItem(scopedKey(STORAGE_KEY_PERSONAL_CACHE_BASE, uid));
+        rawPersonalNotificationsCache = cachedPersonalRaw ? JSON.parse(cachedPersonalRaw) : [];
+      } catch {
+        rawPersonalNotificationsCache = [];
       }
-    } catch {
-      // ignore
-    }
-  },
-
-  markAllAsRead: () => {
-    const current = get().notifications;
-    const allIds = current.map((n) => n.id);
-    saveStoredArray(STORAGE_KEY_READ_IDS, allIds);
-    const updated = current.map((n) => ({ ...n, read: true }));
-    saveStoredNotifications(updated);
-    set({ notifications: updated, unreadCount: 0 });
-
-    // Also update remote docs in Firestore
-    current.forEach((n) => {
-      if (n.id && !n.id.startsWith('notif-')) {
-        updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => {});
-      }
-    });
-  },
-
-  pruneOldNotifications: async (customLimit?: number) => {
-    const max = customLimit || get().maxStoredAmount || getStoredMaxAmount() || DEFAULT_MAX_NOTIFICATIONS;
-    const current = [...get().notifications];
-    current.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-    if (current.length <= max) {
-      return { success: true, prunedCount: 0, preservedCount: current.length };
-    }
-
-    const preserved = current.slice(0, max);
-    const toDelete = current.slice(max);
-
-    // Delete excess old docs from Firestore
-    await Promise.all(
-      toDelete.map((old) =>
-        deleteDoc(doc(db, 'notifications', old.id)).catch(() => {})
-      )
-    );
-
-    // Clean up IDs
-    const oldIds = new Set(toDelete.map((d) => d.id));
-    const nextReadIds = getStoredArray(STORAGE_KEY_READ_IDS).filter((id) => !oldIds.has(id));
-    saveStoredArray(STORAGE_KEY_READ_IDS, nextReadIds);
-
-    const nextArchived = getStoredArray(STORAGE_KEY_ARCHIVED_IDS).filter((id) => !oldIds.has(id));
-    saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, nextArchived);
-
-    saveStoredNotifications(preserved);
-
-    const archivedSet = new Set(nextArchived);
-    const unread = preserved.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-
-    set({
-      notifications: preserved,
-      unreadCount: unread,
-      archivedIds: nextArchived,
-    });
-
-    return {
-      success: true,
-      prunedCount: toDelete.length,
-      preservedCount: preserved.length,
-    };
-  },
-
-  archiveNotification: (id: string, archived: boolean) => {
-    const archivedIds = getStoredArray(STORAGE_KEY_ARCHIVED_IDS);
-    let next: string[];
-    if (archived) {
-      next = Array.from(new Set([...archivedIds, id]));
-    } else {
-      next = archivedIds.filter((item) => item !== id);
-    }
-    saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, next);
-
-    const archivedSet = new Set(next);
-    const current = get().notifications;
-    const unread = current.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-    set({ archivedIds: next, unreadCount: unread });
-  },
-
-  resolveAction: (id: string, _actionId: string, resolvedLabel: string) => {
-    const records = getStoredRecord(STORAGE_KEY_RESOLVED_ACTIONS);
-    records[id] = resolvedLabel;
-    saveStoredRecord(STORAGE_KEY_RESOLVED_ACTIONS, records);
-    set({ resolvedActions: { ...records } });
-  },
-
-  triggerTestNotification: async () => {
-    // Play pleasant temple chime without injecting test text or spamming device popups
-    playNotificationSound();
-  },
-
-  clearTestNotifications: async () => {
-    const current = get().notifications;
-    const testIds = new Set<string>();
-
-    current.forEach((n) => {
-      if (isTestNotificationItem(n)) {
-        testIds.add(n.id);
-      }
-    });
-
-    // 1. Direct deep sweep on Firestore collection for any test documents
-    try {
-      const snap = await getDocs(collection(db, 'notifications'));
-      const testDocRefs = snap.docs.filter((docSnap) => {
-        const d = docSnap.data();
-        const cand: AppNotification = {
-          id: docSnap.id,
-          title: d.title || '',
-          body: d.body || '',
-          type: d.type || 'broadcast',
-          createdAt: d.createdAt?.toDate ? d.createdAt.toDate().toISOString() : d.createdAt || '',
-        };
-        return isTestNotificationItem(cand);
-      });
-
-      testDocRefs.forEach((d) => testIds.add(d.id));
-
-      await Promise.all(
-        testDocRefs.map((docSnap) => deleteDoc(doc(db, 'notifications', docSnap.id)).catch(() => {}))
-      );
-    } catch (err) {
-      console.warn('Direct Firestore test sweep note:', err);
-    }
-
-    // 2. Also delete any identified test IDs from Firestore
-    await Promise.all(
-      Array.from(testIds).map((id) => deleteDoc(doc(db, 'notifications', id)).catch(() => {}))
-    );
-
-    // 3. Clean read & archived IDs
-    const nextReadIds = getStoredArray(STORAGE_KEY_READ_IDS).filter((id) => !testIds.has(id));
-    saveStoredArray(STORAGE_KEY_READ_IDS, nextReadIds);
-
-    const nextArchived = getStoredArray(STORAGE_KEY_ARCHIVED_IDS).filter((id) => !testIds.has(id));
-    saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, nextArchived);
-
-    // 4. Call backend to clear tests from memory too
-    await clearBackendTestNotifications().catch(() => {});
-
-    const remaining = current.filter((n) => !testIds.has(n.id));
-    const archivedSet = new Set(nextArchived);
-    const unread = remaining.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-
-    set({
-      notifications: remaining,
-      archivedIds: nextArchived,
-      unreadCount: unread,
-    });
-
-    return { success: true, clearedCount: testIds.size };
-  },
-
-  deleteNotification: async (id: string) => {
-    try {
-      await deleteDoc(doc(db, 'notifications', id)).catch(() => {});
-
-      const nextRead = getStoredArray(STORAGE_KEY_READ_IDS).filter((item) => item !== id);
-      saveStoredArray(STORAGE_KEY_READ_IDS, nextRead);
-
-      const nextArchived = getStoredArray(STORAGE_KEY_ARCHIVED_IDS).filter((item) => item !== id);
-      saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, nextArchived);
-
-      const current = get().notifications;
-      const remaining = current.filter((n) => n.id !== id);
-      const archivedSet = new Set(nextArchived);
-      const unread = remaining.filter((n) => !n.read && !archivedSet.has(n.id)).length;
 
       set({
-        notifications: remaining,
-        archivedIds: nextArchived,
-        unreadCount: unread,
+        activeUid: uid,
+        userGroups: groups,
+        readIds,
+        archivedIds,
+        deletedIds,
+        resolvedActions,
       });
 
-      return { success: true };
-    } catch (err) {
-      console.warn('Error deleting notification:', err);
-      return { success: false };
-    }
-  },
+      recomputeUserInbox();
 
-  clearAllBroadcastHistory: async () => {
-    const current = get().notifications;
-    const count = current.length;
+      // Re-attach user-specific Firestore subcollection listeners for authenticated users
+      if (personalSubUnsub) {
+        personalSubUnsub();
+        personalSubUnsub = null;
+      }
+      if (metaSubUnsub) {
+        metaSubUnsub();
+        metaSubUnsub = null;
+      }
 
-    try {
-      const snap = await getDocs(collection(db, 'notifications'));
-      await Promise.all(
-        snap.docs.map((docSnap) => deleteDoc(doc(db, 'notifications', docSnap.id)).catch(() => {}))
+      if (profile && !profile.isAnonymous && uid !== 'guest' && !uid.startsWith('guest_')) {
+        try {
+          personalSubUnsub = onSnapshot(
+            query(
+              collection(db, 'users', uid, 'notifications'),
+              orderBy('createdAt', 'desc'),
+              limit(50)
+            ),
+            (snap) => {
+              rawPersonalNotificationsCache = snap.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  title: interpolateNotificationTemplate(data.title || ''),
+                  body: interpolateNotificationTemplate(data.body || ''),
+                  type: data.type || 'broadcast',
+                  devotionalId: data.devotionalId,
+                  createdBy: data.createdBy || 'Ministry Overseer',
+                  createdAt: data.createdAt?.toDate
+                    ? data.createdAt.toDate().toISOString()
+                    : data.createdAt || new Date().toISOString(),
+                  read: Boolean(data.read),
+                  targetGroup: 'personal',
+                  targetUserId: uid,
+                  expiresAt: data.expiresAt || null,
+                  isPersonal: true,
+                };
+              });
+              try {
+                localStorage.setItem(
+                  scopedKey(STORAGE_KEY_PERSONAL_CACHE_BASE, uid),
+                  JSON.stringify(rawPersonalNotificationsCache)
+                );
+              } catch {}
+              recomputeUserInbox();
+            },
+            () => {}
+          );
+        } catch {}
+
+        try {
+          metaSubUnsub = onSnapshot(
+            doc(db, 'users', uid, 'notificationMeta', 'state'),
+            (docSnap) => {
+              if (!docSnap.exists()) return;
+              const data = docSnap.data();
+              const mergedRead = Array.from(
+                new Set([...get().readIds, ...(Array.isArray(data.readIds) ? data.readIds : [])])
+              );
+              const mergedArchived = Array.from(
+                new Set([
+                  ...get().archivedIds,
+                  ...(Array.isArray(data.archivedIds) ? data.archivedIds : []),
+                ])
+              );
+              const mergedDeleted = Array.from(
+                new Set([
+                  ...get().deletedIds,
+                  ...(Array.isArray(data.deletedIds) ? data.deletedIds : []),
+                ])
+              );
+              const mergedResolved = {
+                ...(data.resolvedActions || {}),
+                ...get().resolvedActions,
+              };
+
+              if (data.joinWatermarkAt) {
+                const wm = Date.parse(data.joinWatermarkAt);
+                if (!isNaN(wm) && wm > currentJoinWatermarkMs) {
+                  currentJoinWatermarkMs = wm;
+                  saveStoredNumber(scopedKey(STORAGE_KEY_JOIN_WATERMARK_BASE, uid), wm);
+                }
+              }
+              if (data.dormancyClearedBeforeAt) {
+                const dc = Date.parse(data.dormancyClearedBeforeAt);
+                if (!isNaN(dc) && dc > currentDormancyCutoffMs) {
+                  currentDormancyCutoffMs = dc;
+                  saveStoredNumber(scopedKey(STORAGE_KEY_DORMANCY_CUTOFF_BASE, uid), dc);
+                }
+              }
+
+              saveStoredArray(scopedKey(STORAGE_KEY_READ_IDS_BASE, uid), mergedRead);
+              saveStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid), mergedArchived);
+              saveStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid), mergedDeleted);
+              saveStoredRecord(scopedKey(STORAGE_KEY_RESOLVED_ACTIONS_BASE, uid), mergedResolved);
+
+              set({
+                readIds: mergedRead,
+                archivedIds: mergedArchived,
+                deletedIds: mergedDeleted,
+                resolvedActions: mergedResolved,
+              });
+              recomputeUserInbox();
+            },
+            () => {}
+          );
+        } catch {}
+
+        // Update device token metadata cleanly if permission already granted
+        const perm = get().permission;
+        if (perm === 'granted') {
+          syncDeviceRegistration('granted', uid, undefined, {
+            userGroup: primaryGroup,
+            emailVerified: Boolean(profile.emailVerified),
+            isAdmin: profile.role === 'admin',
+          }).catch(() => {});
+        }
+      }
+    },
+
+    flushOutgoingQueue: async () => {
+      const queue = getOutgoingQueue();
+      if (queue.length === 0) return 0;
+
+      const remaining: OutgoingBroadcastItem[] = [];
+      let flushed = 0;
+
+      for (const entry of queue) {
+        const parts = entry.collectionPath.split('/');
+        const targetRef =
+          parts.length === 3
+            ? doc(db, parts[0], parts[1], parts[2], entry.id)
+            : doc(db, entry.collectionPath, entry.id);
+
+        const fsRes = await withNetworkTimeout(
+          setDoc(targetRef, { ...entry.payload, createdAt: serverTimestamp() }, { merge: true }),
+          6000
+        );
+        const baseUrl = getApiBaseUrl();
+        const apiOk = await fetchWithTimeout(
+          `${baseUrl}/api/notifications/broadcast`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: entry.id, ...entry.serverPayload }),
+          },
+          7000
+        )
+          .then((r) => r.ok)
+          .catch(() => false);
+
+        if (fsRes.ok || apiOk) {
+          flushed++;
+        } else {
+          remaining.push(entry);
+        }
+      }
+
+      saveOutgoingQueue(remaining);
+      set({ outgoingQueueCount: remaining.length });
+      return flushed;
+    },
+
+    checkAndSyncPermissions: async () => {
+      const uid = get().activeUid;
+      const profile = currentUserContext;
+      const perm = await checkAndSyncNotificationPermission(
+        uid !== 'guest' ? uid : undefined,
+        profile
+          ? {
+              userGroup: profile.notificationGroup || (profile.role === 'admin' ? 'admins' : 'all'),
+              emailVerified: Boolean(profile.emailVerified),
+              isAdmin: profile.role === 'admin',
+            }
+          : undefined
       );
-    } catch (err) {
-      console.warn('Firestore purge history note:', err);
-    }
+      set({ permission: perm });
+      if (perm === 'granted') {
+        const res = await flushPendingDeliveries();
+        set({ pendingDeliveriesCount: res.remaining });
+      }
+      return perm;
+    },
 
-    await Promise.all(
-      current.map((n) => deleteDoc(doc(db, 'notifications', n.id)).catch(() => {}))
-    );
+    retryPendingDeliveries: async () => {
+      await get().flushOutgoingQueue().catch(() => {});
+      const res = await flushPendingDeliveries();
+      set({ pendingDeliveriesCount: res.remaining });
+      return res;
+    },
 
-    await clearBackendTestNotifications().catch(() => {});
+    testDeviceDelivery: async () => {
+      const res = await testDeviceNotificationDelivery();
+      if (!res.success && res.diagnostic) {
+        set({ showTroubleshooterModal: true });
+      }
+      return res;
+    },
 
-    saveStoredArray(STORAGE_KEY_READ_IDS, []);
-    saveStoredArray(STORAGE_KEY_ARCHIVED_IDS, []);
+    setMaxStoredAmount: (max: number) => {
+      const val = Math.max(5, Math.min(200, max));
+      saveStoredNumber(STORAGE_KEY_MAX_AMOUNT, val);
+      set({ maxStoredAmount: val });
+      get().pruneOldNotifications(val);
+    },
 
-    set({
-      notifications: [],
-      archivedIds: [],
-      unreadCount: 0,
-    });
+    openDrawer: () => set({ isOpen: true }),
+    closeDrawer: () => set({ isOpen: false }),
 
-    return { success: true, clearedCount: Math.max(count, 1) };
-  },
+    toggleCategoryPreference: (category, val) => {
+      const current = get().categoryPreferences;
+      const nextVal = val !== undefined ? val : !current[category];
+      const updated = { ...current, [category]: nextVal };
+      try {
+        localStorage.setItem(STORAGE_KEY_CATEGORIES, JSON.stringify(updated));
+      } catch {}
+      set({ categoryPreferences: updated });
+      recomputeUserInbox();
+    },
 
-  broadcastNotification: async (data) => {
-    try {
-      // 1. Interpolate template tokens with actual user stats
+    openNotificationDetail: (notifOrId) => {
+      if (!notifOrId) return;
+      if (typeof notifOrId === 'string') {
+        const found = get().notifications.find((n) => n.id === notifOrId) || null;
+        set({ selectedNotificationDetail: found });
+        if (found) get().markAsRead(found.id, true);
+      } else {
+        set({ selectedNotificationDetail: notifOrId });
+        if (notifOrId?.id) get().markAsRead(notifOrId.id, true);
+      }
+    },
+
+    closeNotificationDetail: () => set({ selectedNotificationDetail: null }),
+
+    archiveAllRead: () => {
+      const uid = get().activeUid || 'guest';
+      const readSet = new Set(get().readIds);
+      const readVisible = get()
+        .notifications.filter((n) => n.read || readSet.has(n.id))
+        .map((n) => n.id);
+      const nextArchived = Array.from(new Set([...get().archivedIds, ...readVisible]));
+      saveStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid), nextArchived);
+      set({ archivedIds: nextArchived });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+    },
+
+    restoreAllArchived: () => {
+      const uid = get().activeUid || 'guest';
+      saveStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid), []);
+      set({ archivedIds: [] });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+    },
+
+    toggleSoundEnabled: (val) => {
+      const next = val !== undefined ? val : !get().soundEnabled;
+      try {
+        localStorage.setItem(STORAGE_KEY_SOUND_ENABLED, String(next));
+      } catch {}
+      setNotificationSoundEnabled(next);
+      set({ soundEnabled: next });
+      if (next) playNotificationSound(true);
+    },
+
+    toggleAutoReadOnOpen: (val) => {
+      const next = val !== undefined ? val : !get().autoReadOnOpen;
+      try {
+        localStorage.setItem(STORAGE_KEY_AUTOREAD, String(next));
+      } catch {}
+      set({ autoReadOnOpen: next });
+    },
+
+    setDailyReminderTime: (time) => {
+      try {
+        localStorage.setItem(STORAGE_KEY_REMINDER_TIME, time);
+        scheduleNativeDailyReminder(time).catch(() => {});
+      } catch {}
+      set({ dailyReminderTime: time });
+    },
+
+    clearArchivedNotifications: () => {
+      const uid = get().activeUid || 'guest';
+      const archivedSet = new Set(get().archivedIds);
+      const nextDeleted = Array.from(new Set([...get().deletedIds, ...Array.from(archivedSet)]));
+      saveStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid), nextDeleted);
+      saveStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid), []);
+      set({ archivedIds: [], deletedIds: nextDeleted });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+    },
+
+    requestPermission: async () => {
+      const uid = get().activeUid;
+      const perm = await requestDeviceNotificationPermission(uid !== 'guest' ? uid : undefined);
+      set({ permission: perm });
+      if (perm === 'granted') {
+        showDeviceNotification('Notifications Enabled', {
+          body: "You'll receive daily devotional alerts and ministry announcements.",
+        });
+        playNotificationSound();
+        const res = await flushPendingDeliveries();
+        set({ pendingDeliveriesCount: res.remaining });
+      } else if (perm === 'denied') {
+        set({ showTroubleshooterModal: true });
+      }
+      return perm;
+    },
+
+    // Individual-only read state (NEVER mutates shared global /notifications docs)
+    markAsRead: (id: string, read = true) => {
+      const uid = get().activeUid || 'guest';
+      const currentRead = get().readIds;
+      const nextRead = read
+        ? Array.from(new Set([...currentRead, id]))
+        : currentRead.filter((item) => item !== id);
+      saveStoredArray(scopedKey(STORAGE_KEY_READ_IDS_BASE, uid), nextRead);
+      set({ readIds: nextRead });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+
+      if (
+        uid !== 'guest' &&
+        !uid.startsWith('guest_') &&
+        rawPersonalNotificationsCache.some((p) => p.id === id)
+      ) {
+        setDoc(doc(db, 'users', uid, 'notifications', id), { read }, { merge: true }).catch(() => {});
+      }
+    },
+
+    markAllAsRead: () => {
+      const uid = get().activeUid || 'guest';
+      const visibleIds = get().notifications.map((n) => n.id);
+      const nextRead = Array.from(new Set([...get().readIds, ...visibleIds]));
+      saveStoredArray(scopedKey(STORAGE_KEY_READ_IDS_BASE, uid), nextRead);
+      set({ readIds: nextRead });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+
+      if (uid !== 'guest' && !uid.startsWith('guest_')) {
+        rawPersonalNotificationsCache.forEach((p) => {
+          setDoc(doc(db, 'users', uid, 'notifications', p.id), { read: true }, { merge: true }).catch(
+            () => {}
+          );
+        });
+      }
+    },
+
+    // Individual-only inbox pruning (hides excess old alerts locally for this user without deleting global docs)
+    pruneOldNotifications: async (customLimit?: number) => {
+      const uid = get().activeUid || 'guest';
+      const max = customLimit || get().maxStoredAmount || DEFAULT_MAX_NOTIFICATIONS;
+      const current = [...get().notifications].sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      if (current.length <= max) {
+        return { success: true, prunedCount: 0, preservedCount: current.length };
+      }
+
+      const toHide = current.slice(max);
+      const hideIds = toHide.map((d) => d.id);
+      const nextDeleted = Array.from(new Set([...get().deletedIds, ...hideIds]));
+      saveStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid), nextDeleted);
+      set({ deletedIds: nextDeleted });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+
+      return {
+        success: true,
+        prunedCount: toHide.length,
+        preservedCount: current.length - toHide.length,
+      };
+    },
+
+    archiveNotification: (id: string, archived: boolean) => {
+      const uid = get().activeUid || 'guest';
+      const currentArchived = get().archivedIds;
+      const next = archived
+        ? Array.from(new Set([...currentArchived, id]))
+        : currentArchived.filter((item) => item !== id);
+      saveStoredArray(scopedKey(STORAGE_KEY_ARCHIVED_IDS_BASE, uid), next);
+      set({ archivedIds: next });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+    },
+
+    resolveAction: (id: string, _actionId: string, resolvedLabel: string) => {
+      const uid = get().activeUid || 'guest';
+      const records = { ...get().resolvedActions, [id]: resolvedLabel };
+      saveStoredRecord(scopedKey(STORAGE_KEY_RESOLVED_ACTIONS_BASE, uid), records);
+      set({ resolvedActions: records });
+      persistUserMetaToFirestore(uid);
+    },
+
+    triggerTestNotification: async () => {
+      playNotificationSound();
+    },
+
+    clearTestNotifications: async () => {
+      const uid = get().activeUid || 'guest';
+      const testIds = new Set<string>();
+      get().notifications.forEach((n) => {
+        if (isTestNotificationItem(n)) testIds.add(n.id);
+      });
+
+      const nextDeleted = Array.from(new Set([...get().deletedIds, ...Array.from(testIds)]));
+      saveStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid), nextDeleted);
+      set({ deletedIds: nextDeleted });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+
+      clearBackendTestNotifications().catch(() => {});
+      return { success: true, clearedCount: testIds.size };
+    },
+
+    // Individual delete: removes personal notifications OR hides global broadcasts strictly for this user
+    deleteNotification: async (id: string) => {
+      const uid = get().activeUid || 'guest';
+      const isPersonal = rawPersonalNotificationsCache.some((p) => p.id === id);
+      if (isPersonal && uid !== 'guest' && !uid.startsWith('guest_')) {
+        deleteDoc(doc(db, 'users', uid, 'notifications', id)).catch(() => {});
+        rawPersonalNotificationsCache = rawPersonalNotificationsCache.filter((p) => p.id !== id);
+      }
+
+      const nextDeleted = Array.from(new Set([...get().deletedIds, id]));
+      saveStoredArray(scopedKey(STORAGE_KEY_DELETED_IDS_BASE, uid), nextDeleted);
+      set({ deletedIds: nextDeleted });
+      recomputeUserInbox();
+      persistUserMetaToFirestore(uid);
+
+      return { success: true };
+    },
+
+    // Admin delete: deletes a global broadcast from /notifications
+    adminDeleteBroadcast: async (id: string) => {
+      try {
+        rawGlobalBroadcastsCache = rawGlobalBroadcastsCache.filter((n) => n.id !== id);
+        recomputeUserInbox();
+        await withNetworkTimeout(deleteDoc(doc(db, 'notifications', id)), 6000);
+        return { success: true };
+      } catch {
+        return { success: false };
+      }
+    },
+
+    clearAllBroadcastHistory: async () => {
+      const globals = [...rawGlobalBroadcastsCache];
+      rawGlobalBroadcastsCache = [];
+      recomputeUserInbox();
+
+      try {
+        const snap = await getDocs(collection(db, 'notifications'));
+        await Promise.all(
+          snap.docs.map((d) => deleteDoc(doc(db, 'notifications', d.id)).catch(() => {}))
+        );
+      } catch {}
+
+      await Promise.all(
+        globals.map((n) => deleteDoc(doc(db, 'notifications', n.id)).catch(() => {}))
+      );
+      await clearBackendTestNotifications().catch(() => {});
+      return { success: true, clearedCount: Math.max(globals.length, 1) };
+    },
+
+    addPersonalNotification: async (uid, data) => {
+      if (!uid || uid === 'guest' || uid.startsWith('guest_')) {
+        return { success: false };
+      }
+      const id = data.id || `pers_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const formattedTitle = interpolateNotificationTemplate(data.title);
       const formattedBody = interpolateNotificationTemplate(data.body);
+      const nowIso = new Date().toISOString();
+      const ttlHours = data.ttlHours || 72;
+      const expiresAt =
+        data.expiresAt || new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
+
+      const newNotif: AppNotification = {
+        ...data,
+        id,
+        title: formattedTitle,
+        body: formattedBody,
+        targetGroup: 'personal',
+        targetUserId: uid,
+        isPersonal: true,
+        expiresAt,
+        createdAt: nowIso,
+        read: false,
+      };
+
+      rawPersonalNotificationsCache = deduplicateNotifications([
+        newNotif,
+        ...rawPersonalNotificationsCache,
+      ]);
+      recomputeUserInbox();
+      recordDeliveredId(id);
+
+      showDeviceNotification(formattedTitle, {
+        body: formattedBody,
+        tag: id,
+        data: { id, notificationId: id, devotionalId: data.devotionalId || null, type: data.type },
+        playSound: true,
+      });
 
       const payload = {
         title: formattedTitle,
         body: formattedBody,
         type: data.type || 'broadcast',
         devotionalId: data.devotionalId || null,
-        createdBy: data.createdBy || 'Ministry Overseer',
+        createdBy: data.createdBy || 'MDMI Ministry',
+        targetGroup: 'personal',
+        targetUserId: uid,
+        expiresAt,
+        isPersonal: true,
+        read: false,
         createdAt: serverTimestamp(),
       };
 
-      // Add to Firestore so all clients and devices receive it
-      const docRef = await addDoc(collection(db, 'notifications'), payload);
-      recordDeliveredId(docRef.id);
+      const fsRes = await withNetworkTimeout(
+        setDoc(doc(db, 'users', uid, 'notifications', id), payload, { merge: true }),
+        6000
+      );
 
-      // Trigger device popup & chime for this device
-      showDeviceNotification(formattedTitle, {
-        body: formattedBody,
-        tag: docRef.id,
-        data: {
-          id: docRef.id,
-          notificationId: docRef.id,
-          devotionalId: data.devotionalId || null,
-          type: data.type || 'broadcast',
-          title: formattedTitle,
-          body: formattedBody,
-          createdBy: data.createdBy || 'Ministry Overseer',
-        },
-        playSound: true,
-      });
-
-      // Sync to backend notification registry for connected clients
-      const baseUrl = getApiBaseUrl();
-      fetch(`${baseUrl}/api/notifications/broadcast`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: formattedTitle,
-          body: formattedBody,
-          type: data.type || 'broadcast',
-          devotionalId: data.devotionalId || null,
-          createdBy: data.createdBy || 'Ministry Overseer',
-        }),
-      }).catch(() => {});
-
-      // Update local state immediately so in-app notifications bar shows it instantly
-      const newNotif: AppNotification = {
-        ...data,
-        title: formattedTitle,
-        body: formattedBody,
-        id: docRef.id,
-        createdAt: new Date().toISOString(),
-        read: false,
-      };
-
-      set((state) => {
-        const currentReadIds = new Set(getStoredArray(STORAGE_KEY_READ_IDS));
-        const combined = [newNotif, ...state.notifications].map((n) => ({
-          ...n,
-          read: n.id === newNotif.id ? false : (n.read || currentReadIds.has(n.id)),
-        }));
-        const deduped = deduplicateNotifications(combined);
-        deduped.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-        const maxAmount = state.maxStoredAmount || getStoredMaxAmount() || DEFAULT_MAX_NOTIFICATIONS;
-        const preserved = deduped.slice(0, maxAmount);
-        saveStoredNotifications(preserved);
-
-        const archivedSet = new Set(state.archivedIds);
-        const unread = preserved.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-        return {
-          notifications: preserved,
-          unreadCount: unread,
-        };
-      });
+      if (!fsRes.ok) {
+        const q = getOutgoingQueue();
+        q.push({
+          id,
+          collectionPath: `users/${uid}/notifications`,
+          payload,
+          serverPayload: { ...payload, targetUserId: uid },
+          createdAt: nowIso,
+        });
+        saveOutgoingQueue(q);
+        set({ outgoingQueueCount: q.length });
+      }
 
       return { success: true };
-    } catch (err: any) {
-      console.warn('Broadcast error, falling back locally:', err);
+    },
+
+    broadcastNotification: async (data) => {
       const formattedTitle = interpolateNotificationTemplate(data.title);
       const formattedBody = interpolateNotificationTemplate(data.body);
-      const fallbackId = 'notif-' + Date.now();
-      recordDeliveredId(fallbackId);
+      const nowIso = new Date().toISOString();
+      const targetGroup: NotificationAudienceGroup = data.targetGroup || 'all';
+      const ttlHours = data.ttlHours !== undefined ? data.ttlHours : 72;
+      const expiresAt =
+        data.expiresAt !== undefined
+          ? data.expiresAt
+          : ttlHours && ttlHours > 0
+          ? new Date(Date.now() + ttlHours * 3600 * 1000).toISOString()
+          : null;
 
-      showDeviceNotification(formattedTitle, {
-        body: formattedBody,
-        tag: fallbackId,
-        data: {
-          id: fallbackId,
-          notificationId: fallbackId,
-          devotionalId: data.devotionalId || null,
-          type: data.type || 'broadcast',
+      const docId =
+        data.id || `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      recordDeliveredId(docId);
+
+      // Personal dispatch if targetUserId is given
+      if (data.targetUserId) {
+        return get().addPersonalNotification(data.targetUserId, {
+          ...data,
+          id: docId,
           title: formattedTitle,
           body: formattedBody,
-        },
-        playSound: true,
-      });
+        });
+      }
 
       const newNotif: AppNotification = {
         ...data,
+        id: docId,
         title: formattedTitle,
         body: formattedBody,
-        id: fallbackId,
-        createdAt: new Date().toISOString(),
+        type: data.type || 'broadcast',
+        devotionalId: data.devotionalId || undefined,
+        createdBy: data.createdBy || 'Ministry Overseer',
+        targetGroup,
+        targetUserIds: data.targetUserIds,
+        expiresAt,
+        ttlHours,
+        createdAt: nowIso,
         read: false,
       };
 
-      set((state) => {
-        const currentReadIds = new Set(getStoredArray(STORAGE_KEY_READ_IDS));
-        const combined = [newNotif, ...state.notifications].map((n) => ({
-          ...n,
-          read: n.id === newNotif.id ? false : (n.read || currentReadIds.has(n.id)),
-        }));
-        const deduped = deduplicateNotifications(combined);
-        deduped.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      // Optimistic local inbox update so slow networks never stall UI
+      rawGlobalBroadcastsCache = deduplicateNotifications([newNotif, ...rawGlobalBroadcastsCache]);
+      recomputeUserInbox();
 
-        const maxAmount = state.maxStoredAmount || getStoredMaxAmount() || DEFAULT_MAX_NOTIFICATIONS;
-        const preserved = deduped.slice(0, maxAmount);
-        saveStoredNotifications(preserved);
+      // Local device alert + chime if current user belongs to audience
+      const myGroups = get().userGroups || ['all'];
+      if (targetGroup === 'all' || myGroups.includes(targetGroup)) {
+        showDeviceNotification(formattedTitle, {
+          body: formattedBody,
+          tag: docId,
+          data: {
+            id: docId,
+            notificationId: docId,
+            devotionalId: data.devotionalId || null,
+            type: data.type || 'broadcast',
+            title: formattedTitle,
+            body: formattedBody,
+            createdBy: data.createdBy || 'Ministry Overseer',
+          },
+          playSound: true,
+        });
+      }
 
-        const archivedSet = new Set(state.archivedIds);
-        const unread = preserved.filter((n) => !n.read && !archivedSet.has(n.id)).length;
-        return {
-          notifications: preserved,
-          unreadCount: unread,
-        };
-      });
+      const firestorePayload: Record<string, any> = {
+        title: formattedTitle,
+        body: formattedBody,
+        type: data.type || 'broadcast',
+        devotionalId: data.devotionalId || null,
+        createdBy: data.createdBy || 'Ministry Overseer',
+        targetGroup,
+        targetUserIds: data.targetUserIds || null,
+        expiresAt,
+        ttlHours: ttlHours || null,
+        sourceScheduleId: data.sourceScheduleId || null,
+        createdAt: serverTimestamp(),
+      };
+
+      const serverPayload = {
+        id: docId,
+        title: formattedTitle,
+        body: formattedBody,
+        type: data.type || 'broadcast',
+        devotionalId: data.devotionalId || null,
+        createdBy: data.createdBy || 'Ministry Overseer',
+        targetGroup,
+        targetUserIds: data.targetUserIds,
+        expiresAt,
+        ttlHours,
+      };
+
+      // Bounded write to Firestore & backend API (prevents "Dispatching..." hang on slow networks)
+      const [fsRes, apiRes] = await Promise.all([
+        withNetworkTimeout(
+          setDoc(doc(db, 'notifications', docId), firestorePayload, { merge: false }),
+          6000
+        ),
+        fetchWithTimeout(
+          `${getApiBaseUrl()}/api/notifications/broadcast`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(serverPayload),
+          },
+          8000
+        )
+          .then((r) => ({ ok: r.ok }))
+          .catch(() => ({ ok: false })),
+      ]);
+
+      if (!fsRes.ok && !apiRes.ok) {
+        const q = getOutgoingQueue();
+        q.push({
+          id: docId,
+          collectionPath: 'notifications',
+          payload: firestorePayload,
+          serverPayload,
+          createdAt: nowIso,
+        });
+        saveOutgoingQueue(q);
+        set({ outgoingQueueCount: q.length });
+        return { success: true, queuedOffline: true };
+      }
 
       return { success: true };
-    }
-  },
+    },
 
-  // -------------------------------------------------------------
-  // Notification Schedulers: Timer Triggers & Recurring Schedules
-  // -------------------------------------------------------------
-
-  addTimerTrigger: async (data) => {
-    try {
-      const scheduledMoment = data.scheduledAt
-        ? new Date(data.scheduledAt)
-        : new Date(Date.now() + Math.max(1, data.delayMinutes) * 60 * 1000);
-
-      const scheduleData: Omit<NotificationSchedule, 'id'> = {
-        title: data.title,
-        body: data.body,
-        type: data.type || 'broadcast',
-        triggerType: 'timer',
-        status: 'active',
-        enabled: true,
-        delayMinutes: data.delayMinutes,
-        scheduledAt: scheduledMoment.toISOString(),
-        devotionalId: data.devotionalId || null,
-        triggerCount: 0,
-        createdAt: new Date().toISOString(),
-        createdBy: data.createdBy || 'Ministry Overseer',
-      };
-
-      let assignedId = 'timer_' + Date.now();
+    // -------------------------------------------------------------
+    // Notification Schedulers: Timer Triggers, Recurring & Auto Rules
+    // -------------------------------------------------------------
+    addTimerTrigger: async (data) => {
       try {
-        const docRef = await addDoc(collection(db, 'notificationSchedules'), {
-          ...scheduleData,
-          createdAt: serverTimestamp(),
+        const scheduledMoment = data.scheduledAt
+          ? new Date(data.scheduledAt)
+          : new Date(Date.now() + Math.max(1, data.delayMinutes) * 60 * 1000);
+        const assignedId = `timer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+        const fullSchedule: NotificationSchedule = {
+          id: assignedId,
+          title: data.title,
+          body: data.body,
+          type: data.type || 'broadcast',
+          triggerType: 'timer',
+          status: 'active',
+          enabled: true,
+          delayMinutes: data.delayMinutes,
+          scheduledAt: scheduledMoment.toISOString(),
+          devotionalId: data.devotionalId || null,
+          targetGroup: data.targetGroup || 'all',
+          targetUserIds: data.targetUserIds,
+          ttlHours: data.ttlHours || 24,
+          triggerCount: 0,
+          createdAt: new Date().toISOString(),
+          createdBy: data.createdBy || 'Ministry Overseer',
+        };
+
+        set((state) => {
+          const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
+          saveStoredSchedules(updated);
+          return { schedules: updated };
         });
-        assignedId = docRef.id;
+
+        await Promise.allSettled([
+          withNetworkTimeout(
+            setDoc(doc(db, 'notificationSchedules', assignedId), {
+              ...fullSchedule,
+              createdAt: serverTimestamp(),
+            }),
+            6000
+          ),
+          syncScheduleToBackend(fullSchedule),
+          scheduleNativeTimer(assignedId, data.title, data.body, scheduledMoment, {
+            devotionalId: data.devotionalId,
+            type: data.type || 'broadcast',
+          }),
+        ]);
+
+        return { success: true, id: assignedId };
       } catch (err) {
-        console.info('Local fallback for timer schedule:', err);
+        console.warn('Error adding timer trigger:', err);
+        return { success: false };
       }
+    },
 
-      const fullSchedule: NotificationSchedule = {
-        ...scheduleData,
-        id: assignedId,
-      };
-
-      // Schedule directly into Android Native AlarmManager so it wakes and triggers even when app is closed, idle or killed
-      await scheduleNativeTimer(
-        assignedId,
-        data.title,
-        data.body,
-        scheduledMoment,
-        { devotionalId: data.devotionalId, type: data.type || 'broadcast' }
-      ).catch((e) => console.warn('Native timer registration note:', e));
-
-      // Sync to backend server runner too
-      syncScheduleToBackend(fullSchedule).catch(() => {});
-
-      set((state) => {
-        const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
-        saveStoredSchedules(updated);
-        return { schedules: updated };
-      });
-
-      return { success: true, id: assignedId };
-    } catch (err: any) {
-      console.warn('Error adding timer trigger:', err);
-      return { success: false };
-    }
-  },
-
-  addRecurringSchedule: async (data) => {
-    try {
-      const nextTrigger = computeNextRecurrence(data.recurrence, new Date());
-
-      const scheduleData: Omit<NotificationSchedule, 'id'> = {
-        title: data.title,
-        body: data.body,
-        type: data.type || 'daily',
-        triggerType: 'recurring',
-        status: 'active',
-        enabled: true,
-        recurrence: data.recurrence,
-        nextTriggerAt: nextTrigger.toISOString(),
-        devotionalId: data.devotionalId || null,
-        triggerCount: 0,
-        createdAt: new Date().toISOString(),
-        createdBy: data.createdBy || 'Ministry Overseer',
-      };
-
-      let assignedId = 'recurring_' + Date.now();
+    addRecurringSchedule: async (data) => {
       try {
-        const docRef = await addDoc(collection(db, 'notificationSchedules'), {
-          ...scheduleData,
-          createdAt: serverTimestamp(),
+        const nextTrigger = computeNextRecurrence(data.recurrence, new Date());
+        const assignedId = `recurring_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+        const fullSchedule: NotificationSchedule = {
+          id: assignedId,
+          title: data.title,
+          body: data.body,
+          type: data.type || 'daily',
+          triggerType: 'recurring',
+          status: 'active',
+          enabled: true,
+          recurrence: data.recurrence,
+          nextTriggerAt: nextTrigger.toISOString(),
+          devotionalId: data.devotionalId || null,
+          targetGroup: data.targetGroup || 'all',
+          targetUserIds: data.targetUserIds,
+          ttlHours: data.ttlHours || 24,
+          triggerCount: 0,
+          createdAt: new Date().toISOString(),
+          createdBy: data.createdBy || 'Ministry Overseer',
+        };
+
+        set((state) => {
+          const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
+          saveStoredSchedules(updated);
+          return { schedules: updated };
         });
-        assignedId = docRef.id;
+
+        await Promise.allSettled([
+          withNetworkTimeout(
+            setDoc(doc(db, 'notificationSchedules', assignedId), {
+              ...fullSchedule,
+              createdAt: serverTimestamp(),
+            }),
+            6000
+          ),
+          syncScheduleToBackend(fullSchedule),
+          scheduleNativeRecurring(assignedId, data.title, data.body, data.recurrence, {
+            devotionalId: data.devotionalId,
+            type: data.type || 'daily',
+          }),
+        ]);
+
+        return { success: true, id: assignedId };
       } catch (err) {
-        console.info('Local fallback for recurring schedule:', err);
+        console.warn('Error adding recurring schedule:', err);
+        return { success: false };
       }
+    },
 
-      const fullSchedule: NotificationSchedule = {
-        ...scheduleData,
-        id: assignedId,
-      };
-
-      // Schedule directly into Android Native AlarmManager with allowWhileIdle: true
-      await scheduleNativeRecurring(
-        assignedId,
-        data.title,
-        data.body,
-        data.recurrence,
-        { devotionalId: data.devotionalId, type: data.type || 'daily' }
-      ).catch((e) => console.warn('Native recurring registration note:', e));
-
-      // Sync to backend server runner too
-      syncScheduleToBackend(fullSchedule).catch(() => {});
-
-      set((state) => {
-        const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
-        saveStoredSchedules(updated);
-        return { schedules: updated };
-      });
-
-      return { success: true, id: assignedId };
-    } catch (err: any) {
-      console.warn('Error adding recurring schedule:', err);
-      return { success: false };
-    }
-  },
-
-  addAutomaticRule: async (data) => {
-    try {
-      const scheduleData: Omit<NotificationSchedule, 'id'> = {
-        title: data.title,
-        body: data.body,
-        type: data.type || 'devotional',
-        triggerType: 'auto_event',
-        status: 'active',
-        enabled: data.enabled !== false,
-        autoEventType: data.autoEventType as AutoNotificationEventType,
-        recurrence: data.timeOfDay
-          ? { frequency: 'daily', timeOfDay: data.timeOfDay }
-          : undefined,
-        devotionalId: null,
-        triggerCount: 0,
-        createdAt: new Date().toISOString(),
-        createdBy: data.createdBy || 'Ministry Overseer',
-      };
-
-      let assignedId = 'custom_auto_' + Date.now();
+    addAutomaticRule: async (data) => {
       try {
-        const docRef = await addDoc(collection(db, 'notificationSchedules'), {
-          ...scheduleData,
-          createdAt: serverTimestamp(),
+        const assignedId = `custom_auto_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const recurrence: NotificationRecurrenceRule | undefined = data.timeOfDay
+          ? { frequency: 'daily', timeOfDay: data.timeOfDay, timezone: 'user_local' }
+          : undefined;
+        const nextTriggerAt = recurrence
+          ? computeNextRecurrence(recurrence, new Date()).toISOString()
+          : null;
+
+        const fullSchedule: NotificationSchedule = {
+          id: assignedId,
+          title: data.title,
+          body: data.body,
+          type: data.type || 'devotional',
+          triggerType: 'auto_event',
+          status: data.enabled !== false ? 'active' : 'paused',
+          enabled: data.enabled !== false,
+          autoEventType: data.autoEventType,
+          recurrence,
+          nextTriggerAt,
+          devotionalId: null,
+          targetGroup: data.targetGroup || 'all',
+          ttlHours: data.ttlHours || 24,
+          triggerCount: 0,
+          createdAt: new Date().toISOString(),
+          createdBy: data.createdBy || 'Ministry Overseer',
+        };
+
+        set((state) => {
+          const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
+          saveStoredSchedules(updated);
+          return { schedules: updated };
         });
-        assignedId = docRef.id;
+
+        await Promise.allSettled([
+          withNetworkTimeout(
+            setDoc(doc(db, 'notificationSchedules', assignedId), {
+              ...fullSchedule,
+              createdAt: serverTimestamp(),
+            }),
+            6000
+          ),
+          syncScheduleToBackend(fullSchedule),
+          ...(recurrence && fullSchedule.enabled
+            ? [
+                scheduleNativeRecurring(assignedId, data.title, data.body, recurrence, {
+                  type: data.type || 'devotional',
+                  autoEventType: data.autoEventType,
+                }),
+              ]
+            : []),
+        ]);
+
+        return { success: true, id: assignedId };
       } catch (err) {
-        console.info('Local fallback for automatic rule:', err);
+        console.warn('Error adding automatic notification rule:', err);
+        return { success: false };
       }
+    },
 
-      const fullSchedule: NotificationSchedule = {
-        ...scheduleData,
-        id: assignedId,
-      };
-
-      // If rule has daily time or recurrence, register directly in Android AlarmManager
-      if (scheduleData.recurrence && scheduleData.enabled) {
-        await scheduleNativeRecurring(
-          assignedId,
-          data.title,
-          data.body,
-          scheduleData.recurrence,
-          { type: data.type || 'devotional', autoEventType: data.autoEventType }
-        ).catch((e) => console.warn('Native auto rule registration note:', e));
-      }
-
-      // Sync to backend runner
-      syncScheduleToBackend(fullSchedule).catch(() => {});
-
-      set((state) => {
-        const updated = deduplicateSchedules([fullSchedule, ...state.schedules]);
-        saveStoredSchedules(updated);
-        return { schedules: updated };
-      });
-
-      return { success: true, id: assignedId };
-    } catch (err: any) {
-      console.warn('Error adding automatic notification rule:', err);
-      return { success: false };
-    }
-  },
-
-  updateSchedule: async (id, updates) => {
-    try {
+    updateSchedule: async (id, updates) => {
       try {
-        await updateDoc(doc(db, 'notificationSchedules', id), updates);
-      } catch (err) {
-        console.info('Local fallback for schedule update:', err);
-      }
+        set((state) => {
+          const updated = state.schedules.map((s) => (s.id === id ? { ...s, ...updates } : s));
+          saveStoredSchedules(updated);
+          return { schedules: updated };
+        });
 
-      // Sync native hardware alarm state
-      if (updates.enabled === false || updates.status === 'paused' || updates.status === 'completed') {
-        await cancelNativeSchedule(id).catch(() => {});
-      } else {
-        const schedule = get().schedules.find((s) => s.id === id);
-        const merged = { ...schedule, ...updates };
-        if (merged.enabled && merged.status === 'active' && merged.title) {
-          if (merged.triggerType === 'timer' && merged.scheduledAt) {
-            await scheduleNativeTimer(id, merged.title, merged.body || '', new Date(merged.scheduledAt), {
-              devotionalId: merged.devotionalId,
-              type: merged.type,
-            }).catch(() => {});
-          } else if (merged.recurrence) {
-            await scheduleNativeRecurring(id, merged.title, merged.body || '', merged.recurrence, {
-              devotionalId: merged.devotionalId,
-              type: merged.type,
-            }).catch(() => {});
+        withNetworkTimeout(
+          setDoc(doc(db, 'notificationSchedules', id), updates, { merge: true }),
+          6000
+        ).catch(() => {});
+
+        fetchWithTimeout(
+          `${getApiBaseUrl()}/api/notifications/schedules/${encodeURIComponent(id)}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updates),
+          },
+          7000
+        ).catch(() => {});
+
+        if (updates.enabled === false || updates.status === 'paused' || updates.status === 'completed') {
+          cancelNativeSchedule(id).catch(() => {});
+        } else {
+          const schedule = get().schedules.find((s) => s.id === id);
+          if (schedule && schedule.enabled && schedule.status === 'active' && schedule.title) {
+            if (schedule.triggerType === 'timer' && schedule.scheduledAt) {
+              scheduleNativeTimer(id, schedule.title, schedule.body || '', new Date(schedule.scheduledAt), {
+                devotionalId: schedule.devotionalId,
+                type: schedule.type,
+              }).catch(() => {});
+            } else if (schedule.recurrence) {
+              scheduleNativeRecurring(id, schedule.title, schedule.body || '', schedule.recurrence, {
+                devotionalId: schedule.devotionalId,
+                type: schedule.type,
+              }).catch(() => {});
+            }
           }
+        }
+
+        return { success: true };
+      } catch {
+        return { success: false };
+      }
+    },
+
+    deleteSchedule: async (id) => {
+      try {
+        set((state) => {
+          const updated = state.schedules.filter((s) => s.id !== id);
+          saveStoredSchedules(updated);
+          return { schedules: updated };
+        });
+
+        await Promise.allSettled([
+          withNetworkTimeout(deleteDoc(doc(db, 'notificationSchedules', id)), 6000),
+          cancelNativeSchedule(id),
+          deleteScheduleFromBackend(id),
+        ]);
+
+        return { success: true };
+      } catch {
+        return { success: false };
+      }
+    },
+
+    toggleScheduleEnabled: async (id, enabled) => {
+      const current = get().schedules.find((s) => s.id === id);
+      if (!current) return { success: false };
+
+      if (!enabled) {
+        await cancelNativeSchedule(id).catch(() => {});
+      }
+
+      const updates: Partial<NotificationSchedule> = {
+        enabled,
+        status: enabled ? 'active' : 'paused',
+      };
+
+      if (enabled && current.recurrence) {
+        updates.nextTriggerAt = computeNextRecurrence(current.recurrence, new Date()).toISOString();
+      }
+
+      return get().updateSchedule(id, updates);
+    },
+
+    fireScheduleNow: async (id) => {
+      const item = get().schedules.find((s) => s.id === id);
+      if (!item) return { success: false };
+
+      const nowIso = new Date().toISOString();
+      const updates: Partial<NotificationSchedule> = {
+        lastTriggeredAt: nowIso,
+        triggerCount: (item.triggerCount || 0) + 1,
+      };
+      if (item.triggerType === 'timer') {
+        updates.status = 'completed';
+      } else if (item.recurrence) {
+        updates.nextTriggerAt = computeNextRecurrence(item.recurrence, new Date()).toISOString();
+      }
+
+      await get().broadcastNotification({
+        title: item.title,
+        body: item.body,
+        type: item.type,
+        devotionalId: item.devotionalId || undefined,
+        targetGroup: item.targetGroup || 'all',
+        targetUserIds: item.targetUserIds,
+        ttlHours: item.ttlHours || 24,
+        sourceScheduleId: item.id,
+        createdBy: `${item.createdBy} (Manual Trigger)`,
+      });
+
+      await get().updateSchedule(id, updates);
+      return { success: true };
+    },
+
+    triggerAutoNotification: async (eventType, context) => {
+      const { schedules, broadcastNotification, addPersonalNotification, updateSchedule } = get();
+      let matchingRule = schedules.find(
+        (s) => s.triggerType === 'auto_event' && s.autoEventType === eventType
+      );
+
+      // Respect explicitly disabled rule
+      if (matchingRule && !matchingRule.enabled) {
+        return { success: false };
+      }
+
+      // Fallback to built-in rule template if schedules haven't loaded or for streak_milestone
+      if (!matchingRule) {
+        const defaultTemplate = DEFAULT_AUTOMATIC_RULES.find(
+          (r) => r.autoEventType === eventType
+        );
+        if (defaultTemplate) {
+          matchingRule = {
+            ...defaultTemplate,
+            id: `preset_auto_${eventType}`,
+            createdAt: new Date().toISOString(),
+          };
+        } else if (eventType === 'streak_milestone') {
+          matchingRule = {
+            id: 'preset_auto_streak_milestone',
+            title: '{streak}-Day Devotional Streak Milestone!',
+            body: 'Praise God, {name}! You have walked faithfully in daily scripture meditation for {streak} consecutive days.',
+            type: 'daily',
+            triggerType: 'auto_event',
+            autoEventType: 'streak_milestone',
+            status: 'active',
+            enabled: true,
+            triggerCount: 0,
+            createdAt: new Date().toISOString(),
+            createdBy: 'MDMI Ministry Auto-Engine',
+          };
         }
       }
 
-      set((state) => {
-        const updated = state.schedules.map((s) => (s.id === id ? { ...s, ...updates } : s));
-        saveStoredSchedules(updated);
-        return { schedules: updated };
-      });
+      if (!matchingRule) return { success: false };
 
-      return { success: true };
-    } catch (err) {
-      return { success: false };
-    }
-  },
+      const formattedTitle = interpolateNotificationTemplate(matchingRule.title, context);
+      const formattedBody = interpolateNotificationTemplate(matchingRule.body, context);
 
-  deleteSchedule: async (id) => {
-    try {
-      try {
-        await deleteDoc(doc(db, 'notificationSchedules', id));
-      } catch (err) {
-        console.info('Local fallback for delete schedule:', err);
-      }
-
-      // Cancel Android native hardware alarm
-      await cancelNativeSchedule(id).catch(() => {});
-
-      // Sync deletion to backend
-      deleteScheduleFromBackend(id).catch(() => {});
-
-      set((state) => {
-        const updated = state.schedules.filter((s) => s.id !== id);
-        saveStoredSchedules(updated);
-        return { schedules: updated };
-      });
-
-      return { success: true };
-    } catch (err) {
-      return { success: false };
-    }
-  },
-
-  toggleScheduleEnabled: async (id, enabled) => {
-    const current = get().schedules.find((s) => s.id === id);
-    if (!current) return { success: false };
-
-    if (!enabled) {
-      await cancelNativeSchedule(id).catch(() => {});
-    }
-
-    const updates: Partial<NotificationSchedule> = {
-      enabled,
-      status: enabled ? 'active' : 'paused',
-    };
-
-    if (enabled && current.recurrence) {
-      updates.nextTriggerAt = computeNextRecurrence(current.recurrence, new Date()).toISOString();
-      await scheduleNativeRecurring(id, current.title, current.body, current.recurrence, {
-        devotionalId: current.devotionalId,
-        type: current.type,
-      }).catch(() => {});
-    } else if (enabled && current.triggerType === 'timer' && current.scheduledAt) {
-      await scheduleNativeTimer(id, current.title, current.body, new Date(current.scheduledAt), {
-        devotionalId: current.devotionalId,
-        type: current.type,
-      }).catch(() => {});
-    }
-
-    return get().updateSchedule(id, updates);
-  },
-
-  fireScheduleNow: async (id) => {
-    const item = get().schedules.find((s) => s.id === id);
-    if (!item) return { success: false };
-
-    // Broadcast the notification right now
-    await get().broadcastNotification({
-      title: item.title,
-      body: item.body,
-      type: item.type,
-      devotionalId: item.devotionalId || undefined,
-      createdBy: `${item.createdBy} (Manual Trigger)`,
-    });
-
-    const nowIso = new Date().toISOString();
-    const updates: Partial<NotificationSchedule> = {
-      lastTriggeredAt: nowIso,
-      triggerCount: (item.triggerCount || 0) + 1,
-    };
-
-    if (item.triggerType === 'timer') {
-      updates.status = 'completed';
-    } else if (item.recurrence) {
-      updates.nextTriggerAt = computeNextRecurrence(item.recurrence, new Date()).toISOString();
-    }
-
-    await get().updateSchedule(id, updates);
-    return { success: true };
-  },
-
-  triggerAutoNotification: async (eventType, context) => {
-    const { schedules, broadcastNotification } = get();
-    const matchingRule = schedules.find(
-      (s) => s.triggerType === 'auto_event' && s.autoEventType === eventType && s.enabled
-    );
-
-    if (!matchingRule) return { success: false };
-
-    const formattedTitle = interpolateNotificationTemplate(matchingRule.title, context);
-    const formattedBody = interpolateNotificationTemplate(matchingRule.body, context);
-
-    await broadcastNotification({
-      title: formattedTitle,
-      body: formattedBody,
-      type: matchingRule.type,
-      devotionalId: context?.devotionalId || matchingRule.devotionalId || undefined,
-      createdBy: 'MDMI Ministry Auto-Engine',
-    });
-
-    const nowIso = new Date().toISOString();
-    const updates: Partial<NotificationSchedule> = {
-      lastTriggeredAt: nowIso,
-      triggerCount: (matchingRule.triggerCount || 0) + 1,
-    };
-
-    if (matchingRule.recurrence) {
-      updates.nextTriggerAt = computeNextRecurrence(matchingRule.recurrence, new Date()).toISOString();
-    }
-
-    await get().updateSchedule(matchingRule.id, updates);
-    return { success: true };
-  },
-
-  initializeNotifications: () => {
-    const readIds = new Set(getStoredArray(STORAGE_KEY_READ_IDS));
-    const archivedSet = new Set(getStoredArray(STORAGE_KEY_ARCHIVED_IDS));
-
-    // Register SW in background
-    registerServiceWorker().catch(() => {});
-
-    // Asynchronously verify and sync persistent notification permission with OS (Android & Web)
-    checkAndSyncNotificationPermission().then((perm) => {
-      set({ permission: perm });
-      if (perm === 'granted') {
-        flushPendingDeliveries().then(({ remaining }) => {
-          set({ pendingDeliveriesCount: remaining });
+      // Personal event (e.g. streak milestone for a specific user)
+      if (context?.uid) {
+        await addPersonalNotification(context.uid, {
+          title: formattedTitle,
+          body: formattedBody,
+          type: matchingRule.type,
+          devotionalId: context.devotionalId || matchingRule.devotionalId || undefined,
+          createdBy: 'MDMI Ministry Auto-Engine',
         });
+        return { success: true };
       }
-    }).catch(() => {});
 
-    // Listen for app visibility changes (e.g. user toggles permissions in phone settings and returns)
-    const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        checkAndSyncNotificationPermission().then((perm) => {
-          set({ permission: perm });
-          if (perm === 'granted') {
-            flushPendingDeliveries().then(({ remaining }) => {
-              set({ pendingDeliveriesCount: remaining });
-            });
-          }
-        }).catch(() => {});
+      await broadcastNotification({
+        title: formattedTitle,
+        body: formattedBody,
+        type: matchingRule.type,
+        devotionalId: context?.devotionalId || matchingRule.devotionalId || undefined,
+        targetGroup: matchingRule.targetGroup || 'all',
+        ttlHours: matchingRule.ttlHours || 24,
+        sourceScheduleId: matchingRule.id,
+        createdBy: 'MDMI Ministry Auto-Engine',
+      });
+
+      if (schedules.some((s) => s.id === matchingRule!.id)) {
+        const updates: Partial<NotificationSchedule> = {
+          lastTriggeredAt: new Date().toISOString(),
+          triggerCount: (matchingRule.triggerCount || 0) + 1,
+        };
+        if (matchingRule.recurrence) {
+          updates.nextTriggerAt = computeNextRecurrence(
+            matchingRule.recurrence,
+            new Date()
+          ).toISOString();
+        }
+        await updateSchedule(matchingRule.id, updates);
       }
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
 
-    set({
-      permission: getDeviceNotificationPermission(),
-      platform: detectPlatform(),
-      archivedIds: Array.from(archivedSet),
-      resolvedActions: getStoredRecord(STORAGE_KEY_RESOLVED_ACTIONS),
-      pendingDeliveriesCount: getStoredPendingQueue().length,
-    });
+      return { success: true };
+    },
 
-    // Immediately sync all stored schedules & preset rules into native Android hardware AlarmManager
-    syncAllSchedulesToNative(get().schedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
+    initializeNotifications: () => {
+      registerServiceWorker().catch(() => {});
 
-    // Auto purge any test notifications and test text from Firestore & local storage
-    get().clearTestNotifications().catch(() => {});
+      get().checkAndSyncPermissions().catch(() => {});
 
-    // 1. Attach Firestore realtime listener for Notifications
-    let unsubNotifications = () => {};
-    let isInitialSnapshot = true;
-    try {
-      const q = query(
-        collection(db, 'notifications'),
-        orderBy('createdAt', 'desc'),
-        limit(50)
-      );
+      const handleVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          get().checkAndSyncPermissions().catch(() => {});
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+      }
 
-      unsubNotifications = onSnapshot(
-        q,
-        (snapshot) => {
-          if (!snapshot.empty) {
-            // Dynamic check of latest read and archived sets
-            const currentReadIds = new Set(getStoredArray(STORAGE_KEY_READ_IDS));
-            const currentArchived = new Set(getStoredArray(STORAGE_KEY_ARCHIVED_IDS));
+      set({
+        permission: getDeviceNotificationPermission(),
+        platform: detectPlatform(),
+        resolvedActions: getStoredRecord(
+          scopedKey(STORAGE_KEY_RESOLVED_ACTIONS_BASE, get().activeUid || 'guest')
+        ),
+        pendingDeliveriesCount: getStoredPendingQueue().length,
+        outgoingQueueCount: getOutgoingQueue().length,
+      });
 
+      syncAllSchedulesToNative(get().schedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
+      get().flushOutgoingQueue().catch(() => {});
+
+      // 1. Attach Firestore realtime listener for Global Broadcasts
+      let unsubNotifications = () => {};
+      try {
+        const q = query(
+          collection(db, 'notifications'),
+          orderBy('createdAt', 'desc'),
+          limit(60)
+        );
+
+        unsubNotifications = onSnapshot(
+          q,
+          (snapshot) => {
             const remote: AppNotification[] = snapshot.docs.map((docSnap) => {
               const data = docSnap.data();
               const createdAt = data.createdAt?.toDate
                 ? data.createdAt.toDate().toISOString()
                 : data.createdAt || new Date().toISOString();
-              const isRead = currentReadIds.has(docSnap.id) || Boolean(data.read);
               return {
                 id: docSnap.id,
                 title: interpolateNotificationTemplate(data.title || ''),
                 body: interpolateNotificationTemplate(data.body || ''),
                 type: data.type || 'broadcast',
                 devotionalId: data.devotionalId,
-                createdBy: data.createdBy || 'Overseer',
+                createdBy: data.createdBy || 'Ministry Overseer',
                 createdAt,
-                read: isRead,
+                targetGroup: data.targetGroup || 'all',
+                targetUserIds: Array.isArray(data.targetUserIds) ? data.targetUserIds : undefined,
+                targetUserId: data.targetUserId,
+                expiresAt: data.expiresAt || null,
+                ttlHours: data.ttlHours,
+                sourceScheduleId: data.sourceScheduleId,
               };
             });
 
-            const dedupedRemote = deduplicateNotifications(remote);
-            // Sort by createdAt descending (newest first)
-            dedupedRemote.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            rawGlobalBroadcastsCache = deduplicateNotifications(remote);
+            recomputeUserInbox();
 
-            // Respect local client storage cache without mutating or deleting remote Firestore documents
-            const maxAmount = get().maxStoredAmount || getStoredMaxAmount() || DEFAULT_MAX_NOTIFICATIONS;
-            const finalNotifications = dedupedRemote.slice(0, Math.max(maxAmount, 100));
-            saveStoredNotifications(finalNotifications);
-
-            // Intelligent delivery queueing:
-            // 1. Maintain complete in-app notification inbox history for all broadcasts.
-            // 2. For hardware POPUPS / BANNERS:
-            //    - Never pop up notifications created before the user first installed/opened the app.
-            //    - Never spam returning/dormant users with popups for notifications older than 24 hours.
+            // Queue hardware popup banners ONLY for fresh, non-expired notifications relevant to this user
+            const visibleList = get().notifications;
             const deliveredSet = getStoredDeliveredIds();
-            const firstInstalledAt = getOrSetFirstInstalledAt();
             const maxAlertAgeMs = MAX_POPUP_ALERT_AGE_HOURS * 60 * 60 * 1000;
             const nowTime = Date.now();
-            let queue = getStoredPendingQueue();
+            const queue = getStoredPendingQueue();
             let queueChanged = false;
 
-            for (const n of dedupedRemote) {
-              if (!n || !n.id || isTestNotificationItem(n)) continue;
+            for (const n of visibleList) {
+              if (!n || !n.id || isTestNotificationItem(n) || n.read) continue;
               if (deliveredSet.has(n.id)) continue;
 
               const createdTime = new Date(n.createdAt).getTime();
-
-              // Rule A: If notification was created before the app was installed, auto-mark delivered for popups
-              // (It stays in the inbox history cleanly, but won't bombard the new user with outdated alerts).
-              if (createdTime < firstInstalledAt - 60000) {
+              if (
+                createdTime < currentJoinWatermarkMs ||
+                nowTime - createdTime > maxAlertAgeMs ||
+                (currentDormancyCutoffMs > 0 && createdTime < currentDormancyCutoffMs)
+              ) {
                 recordDeliveredId(n.id);
                 continue;
               }
 
-              // Rule B: If the notification is older than 24 hours, mark delivered without popping up on screen.
-              if (nowTime - createdTime > maxAlertAgeMs) {
-                recordDeliveredId(n.id);
-                continue;
-              }
-
-              const inQueue = queue.some((q) => q.id === n.id);
-              if (!inQueue) {
+              if (!queue.some((item) => item.id === n.id)) {
                 queue.push({
                   id: n.id,
                   title: n.title,
                   body: n.body,
                   devotionalId: n.devotionalId,
+                  type: n.type,
                   createdAt: n.createdAt,
                   attempts: 0,
                 });
@@ -1560,203 +1996,205 @@ export const useNotificationStore = create<NotificationStoreState>((set, get) =>
               }
             }
 
-            // Update user activity timestamp
-            updateLastActiveAt();
+            saveStoredNumber(scopedKey(STORAGE_KEY_LAST_ACTIVE_BASE, get().activeUid || 'guest'), nowTime);
 
             if (queueChanged) {
               saveStoredPendingQueue(queue);
               set({ pendingDeliveriesCount: queue.length });
             }
 
-            // Flush pending deliveries silently without recurring chime
             flushPendingDeliveries().then(({ remaining }) => {
               set({ pendingDeliveriesCount: remaining });
             });
-
-            isInitialSnapshot = false;
-
-            // In-app notifications are ALWAYS updated and shown regardless of device notification permission!
-            const unread = dedupedRemote.filter(
-              (n) => !n.read && !currentArchived.has(n.id) && !isTestNotificationItem(n)
-            ).length;
-            set({
-              notifications: dedupedRemote,
-              unreadCount: unread,
-            });
-          } else {
-            isInitialSnapshot = false;
-            // Clean empty state when no broadcasts yet (NO dummy test seeds)
-            saveStoredNotifications([]);
-            set({
-              notifications: [],
-              unreadCount: 0,
-            });
+          },
+          (err) => {
+            console.info('Notifications snapshot listener note:', err);
           }
-        },
-        (err) => {
-          console.info('Notifications snapshot listener note:', err);
-        }
-      );
-    } catch (err) {
-      console.info('Using local notifications mode:', err);
-    }
-
-    // 2. Attach Firestore realtime listener for Notification Schedules
-    let unsubSchedules = () => {};
-    try {
-      unsubSchedules = onSnapshot(
-        collection(db, 'notificationSchedules'),
-        (snapshot) => {
-          if (!snapshot.empty) {
-            const list: NotificationSchedule[] = snapshot.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                title: data.title,
-                body: data.body,
-                type: data.type || 'broadcast',
-                triggerType: data.triggerType || 'timer',
-                status: data.status || 'active',
-                enabled: data.enabled !== false,
-                scheduledAt: data.scheduledAt || null,
-                delayMinutes: data.delayMinutes || undefined,
-                recurrence: data.recurrence || undefined,
-                autoEventType: data.autoEventType || undefined,
-                devotionalId: data.devotionalId || null,
-                lastTriggeredAt: data.lastTriggeredAt || null,
-                nextTriggerAt: data.nextTriggerAt || null,
-                triggerCount: data.triggerCount || 0,
-                createdAt: data.createdAt?.toDate
-                  ? data.createdAt.toDate().toISOString()
-                  : data.createdAt || new Date().toISOString(),
-                createdBy: data.createdBy || 'Overseer',
-              };
-            });
-
-            const deduped = deduplicateSchedules(list);
-            saveStoredSchedules(deduped);
-            set({ schedules: deduped });
-            // Sync all active schedules and auto rules straight to native Android AlarmManager
-            syncAllSchedulesToNative(deduped, DEFAULT_AUTOMATIC_RULES).catch(() => {});
-          } else {
-            // Seed default automatic rules into Firestore if collection is empty
-            const seedSchedules: NotificationSchedule[] = DEFAULT_AUTOMATIC_RULES.map((rule, idx) => ({
-              ...rule,
-              id: `preset_auto_${idx + 1}`,
-              createdAt: new Date().toISOString(),
-            }));
-
-            // Attempt to write presets to Firestore for persistent syncing
-            seedSchedules.forEach((preset) => {
-              setDoc(doc(db, 'notificationSchedules', preset.id), preset).catch(() => {});
-            });
-
-            saveStoredSchedules(seedSchedules);
-            set({ schedules: seedSchedules });
-            syncAllSchedulesToNative(seedSchedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
-          }
-        },
-        (err) => {
-          console.info('Schedules listener notice:', err);
-          // Load local cache if offline
-          const cached = getStoredSchedules();
-          if (cached.length > 0) {
-            set({ schedules: cached });
-            syncAllSchedulesToNative(cached, DEFAULT_AUTOMATIC_RULES).catch(() => {});
-          } else {
-            const seedSchedules: NotificationSchedule[] = DEFAULT_AUTOMATIC_RULES.map((rule, idx) => ({
-              ...rule,
-              id: `local_auto_${idx + 1}`,
-              createdAt: new Date().toISOString(),
-            }));
-            set({ schedules: seedSchedules });
-            syncAllSchedulesToNative(seedSchedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
-          }
-        }
-      );
-    } catch (err) {
-      console.info('Using local schedules cache:', err);
-      syncAllSchedulesToNative(get().schedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
-    }
-
-    // 3. Background Engine Ticker (Runs every 15 seconds to check active timers & schedules)
-    if (globalTickerInterval) {
-      clearInterval(globalTickerInterval);
-      globalTickerInterval = null;
-    }
-
-    globalTickerInterval = setInterval(async () => {
-      const { schedules, broadcastNotification, updateSchedule } = get();
-      const now = Date.now();
-
-      for (const item of schedules) {
-        if (!item.enabled || item.status !== 'active') continue;
-
-        // A) Timer Triggers
-        if (item.triggerType === 'timer' && item.scheduledAt) {
-          const scheduledTime = new Date(item.scheduledAt).getTime();
-          if (scheduledTime <= now) {
-            await updateSchedule(item.id, {
-              status: 'completed',
-              lastTriggeredAt: new Date().toISOString(),
-              triggerCount: (item.triggerCount || 0) + 1,
-            });
-
-            await broadcastNotification({
-              title: item.title,
-              body: item.body,
-              type: item.type,
-              devotionalId: item.devotionalId || undefined,
-              createdBy: `${item.createdBy} (Timer Trigger)`,
-            });
-          }
-        }
-
-        // B) Recurring Schedules & Scheduled Automatic Events
-        if (
-          (item.triggerType === 'recurring' || item.triggerType === 'auto_event') &&
-          item.nextTriggerAt &&
-          item.recurrence
-        ) {
-          const nextTime = new Date(item.nextTriggerAt).getTime();
-          if (nextTime <= now) {
-            const nextIso = computeNextRecurrence(item.recurrence, new Date()).toISOString();
-            await updateSchedule(item.id, {
-              lastTriggeredAt: new Date().toISOString(),
-              nextTriggerAt: nextIso,
-              triggerCount: (item.triggerCount || 0) + 1,
-            });
-
-            await broadcastNotification({
-              title: item.title,
-              body: item.body,
-              type: item.type,
-              devotionalId: item.devotionalId || undefined,
-              createdBy: `${item.createdBy} (Automated Schedule)`,
-            });
-          }
-        }
+        );
+      } catch (err) {
+        console.info('Using local notifications mode:', err);
       }
 
-      // C) Retry Engine: Continuously flush pending deliveries if any are queued
-      const currentQueue = getStoredPendingQueue();
-      if (currentQueue.length > 0) {
-        const res = await flushPendingDeliveries();
-        set({ pendingDeliveriesCount: res.remaining });
-      }
-    }, 30000);
+      // 2. Attach Firestore realtime listener for Notification Schedules
+      let unsubSchedules = () => {};
+      try {
+        unsubSchedules = onSnapshot(
+          collection(db, 'notificationSchedules'),
+          (snapshot) => {
+            if (!snapshot.empty) {
+              const list: NotificationSchedule[] = snapshot.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  title: data.title,
+                  body: data.body,
+                  type: data.type || 'broadcast',
+                  triggerType: data.triggerType || 'timer',
+                  status: data.status || 'active',
+                  enabled: data.enabled !== false,
+                  scheduledAt: data.scheduledAt || null,
+                  delayMinutes: data.delayMinutes || undefined,
+                  recurrence: data.recurrence || undefined,
+                  autoEventType: data.autoEventType || undefined,
+                  devotionalId: data.devotionalId || null,
+                  targetGroup: data.targetGroup || 'all',
+                  targetUserIds: Array.isArray(data.targetUserIds) ? data.targetUserIds : undefined,
+                  ttlHours: data.ttlHours,
+                  lastTriggeredAt: data.lastTriggeredAt || null,
+                  nextTriggerAt: data.nextTriggerAt || null,
+                  triggerCount: data.triggerCount || 0,
+                  createdAt: data.createdAt?.toDate
+                    ? data.createdAt.toDate().toISOString()
+                    : data.createdAt || new Date().toISOString(),
+                  createdBy: data.createdBy || 'Ministry Overseer',
+                };
+              });
 
-    return () => {
-      unsubNotifications();
-      unsubSchedules();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
+              const deduped = deduplicateSchedules(list);
+              saveStoredSchedules(deduped);
+              set({ schedules: deduped });
+              syncAllSchedulesToNative(deduped, DEFAULT_AUTOMATIC_RULES).catch(() => {});
+            } else {
+              const seedSchedules: NotificationSchedule[] = DEFAULT_AUTOMATIC_RULES.map((rule, idx) => ({
+                ...rule,
+                id: `preset_auto_${idx + 1}`,
+                createdAt: new Date().toISOString(),
+              }));
+
+              seedSchedules.forEach((preset) => {
+                setDoc(doc(db, 'notificationSchedules', preset.id), preset, { merge: true }).catch(
+                  () => {}
+                );
+              });
+
+              saveStoredSchedules(seedSchedules);
+              set({ schedules: seedSchedules });
+              syncAllSchedulesToNative(seedSchedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
+            }
+          },
+          (err) => {
+            console.info('Schedules listener notice:', err);
+            const cached = getStoredSchedules();
+            if (cached.length > 0) {
+              set({ schedules: cached });
+              syncAllSchedulesToNative(cached, DEFAULT_AUTOMATIC_RULES).catch(() => {});
+            }
+          }
+        );
+      } catch (err) {
+        console.info('Using local schedules cache:', err);
+        syncAllSchedulesToNative(get().schedules, DEFAULT_AUTOMATIC_RULES).catch(() => {});
       }
+
+      // 3. Background Engine Ticker (runs every 30s; idempotent + admin/grace-window gated to prevent multi-client duplicates)
       if (globalTickerInterval) {
         clearInterval(globalTickerInterval);
         globalTickerInterval = null;
       }
-    };
-  },
+
+      globalTickerInterval = setInterval(async () => {
+        const { schedules, broadcastNotification, updateSchedule, flushOutgoingQueue } = get();
+        const now = Date.now();
+        const isAdminClient = currentUserContext?.role === 'admin';
+
+        for (const item of schedules) {
+          if (!item.enabled || item.status !== 'active') continue;
+
+          // Prevent firing if triggered within the last 55 seconds
+          if (item.lastTriggeredAt && now - Date.parse(item.lastTriggeredAt) < 55000) {
+            continue;
+          }
+
+          // A) Timer Triggers (client acts after 45s grace period so server runner executes first if online, or immediately if admin offline)
+          if (item.triggerType === 'timer' && item.scheduledAt) {
+            const scheduledTime = new Date(item.scheduledAt).getTime();
+            const graceMs = isAdminClient ? 45000 : 120000;
+            if (scheduledTime <= now - graceMs) {
+              const deterministicId = `sched_${item.id}_timer`;
+              await updateSchedule(item.id, {
+                status: 'completed',
+                lastTriggeredAt: new Date().toISOString(),
+                triggerCount: (item.triggerCount || 0) + 1,
+              });
+
+              await broadcastNotification({
+                id: deterministicId,
+                title: item.title,
+                body: item.body,
+                type: item.type,
+                devotionalId: item.devotionalId || undefined,
+                targetGroup: item.targetGroup || 'all',
+                targetUserIds: item.targetUserIds,
+                ttlHours: item.ttlHours || 24,
+                sourceScheduleId: item.id,
+                createdBy: `${item.createdBy} (Timer Trigger)`,
+              });
+            }
+          }
+
+          // B) Recurring & Auto Event Schedules
+          if (
+            (item.triggerType === 'recurring' || item.triggerType === 'auto_event') &&
+            item.nextTriggerAt &&
+            item.recurrence
+          ) {
+            const nextTime = new Date(item.nextTriggerAt).getTime();
+            const graceMs = isAdminClient ? 45000 : 120000;
+            if (nextTime <= now - graceMs) {
+              const bucket = Math.floor(nextTime / 60000);
+              const deterministicId = `sched_${item.id}_${bucket}`;
+              const nextIso = computeNextRecurrence(item.recurrence, new Date()).toISOString();
+
+              await updateSchedule(item.id, {
+                lastTriggeredAt: new Date().toISOString(),
+                nextTriggerAt: nextIso,
+                triggerCount: (item.triggerCount || 0) + 1,
+              });
+
+              await broadcastNotification({
+                id: deterministicId,
+                title: item.title,
+                body: item.body,
+                type: item.type,
+                devotionalId: item.devotionalId || undefined,
+                targetGroup: item.targetGroup || 'all',
+                targetUserIds: item.targetUserIds,
+                ttlHours: item.ttlHours || 24,
+                sourceScheduleId: item.id,
+                createdBy: `${item.createdBy} (Automated Schedule)`,
+              });
+            }
+          }
+        }
+
+        // C) Flush any offline-queued outgoing broadcasts & pending device banners
+        await flushOutgoingQueue().catch(() => {});
+        const currentQueue = getStoredPendingQueue();
+        if (currentQueue.length > 0) {
+          const res = await flushPendingDeliveries();
+          set({ pendingDeliveriesCount: res.remaining });
+        }
+      }, 30000);
+
+      return () => {
+        unsubNotifications();
+        unsubSchedules();
+        if (personalSubUnsub) {
+          personalSubUnsub();
+          personalSubUnsub = null;
+        }
+        if (metaSubUnsub) {
+          metaSubUnsub();
+          metaSubUnsub = null;
+        }
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+        }
+        if (globalTickerInterval) {
+          clearInterval(globalTickerInterval);
+          globalTickerInterval = null;
+        }
+      };
+    },
   };
 });

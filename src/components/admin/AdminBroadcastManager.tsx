@@ -31,6 +31,7 @@ import {
   NotificationSchedule,
   NotificationRecurrenceRule,
   AutoNotificationEventType,
+  NotificationAudienceGroup,
 } from '../../types';
 import { formatTimeRemaining } from '../../services/notificationSchedulerEngine';
 import { AlertCard } from '@/components/ui/card-8';
@@ -40,6 +41,33 @@ import { PaginationPageDefault } from '@/components/application/pagination/pagin
 import { MotionButton } from '@/components/ui/motion-button';
 
 type AdminNotificationSubTab = 'instant' | 'timer' | 'recurring' | 'automatic' | 'history';
+
+const AUDIENCE_GROUP_OPTIONS: { value: NotificationAudienceGroup; label: string }[] = [
+  { value: 'all', label: 'All Disciples' },
+  { value: 'verified', label: 'Verified Emails Only' },
+  { value: 'unverified', label: 'Unverified Accounts' },
+  { value: 'new_disciples', label: 'New Disciples (< 7 days)' },
+  { value: 'active_readers', label: 'Active Readers' },
+  { value: 'admins', label: 'Overseers & Admins' },
+];
+
+const EXPIRATION_TTL_OPTIONS: { value: number; label: string }[] = [
+  { value: 24, label: '24 Hours (Fresh only)' },
+  { value: 72, label: '3 Days' },
+  { value: 168, label: '7 Days' },
+  { value: 0, label: 'No Expiry' },
+];
+
+const AUDIENCE_LABEL_MAP: Record<string, string> = {
+  all: 'All Disciples',
+  verified: 'Verified',
+  unverified: 'Unverified',
+  new_disciples: 'New Disciples',
+  active_readers: 'Active Readers',
+  admins: 'Admins',
+  specific_users: 'Targeted Users',
+  personal: 'Personal',
+};
 
 const QUICK_TIMER_PRESETS = [
   { label: '5 Minutes', minutes: 5 },
@@ -70,6 +98,7 @@ export const AdminBroadcastManager: React.FC = () => {
   const {
     broadcastNotification,
     notifications,
+    allGlobalBroadcasts,
     schedules,
     addTimerTrigger,
     addRecurringSchedule,
@@ -80,12 +109,14 @@ export const AdminBroadcastManager: React.FC = () => {
     fireScheduleNow,
     triggerAutoNotification,
     clearTestNotifications,
-    deleteNotification,
+    adminDeleteBroadcast,
     clearAllBroadcastHistory,
     permission,
     requestPermission,
     platform,
     triggerTestNotification,
+    outgoingQueueCount,
+    flushOutgoingQueue,
   } = useNotificationStore();
 
   const { devotionals } = useDevotionalStore();
@@ -95,6 +126,9 @@ export const AdminBroadcastManager: React.FC = () => {
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [isClearingTests, setIsClearingTests] = useState(false);
   const [isClearingAll, setIsClearingAll] = useState(false);
+  const [confirmClearAllLogs, setConfirmClearAllLogs] = useState(false);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [isFlushingOutbox, setIsFlushingOutbox] = useState(false);
 
   // Pagination states
   const [historyPage, setHistoryPage] = useState<number>(1);
@@ -109,6 +143,8 @@ export const AdminBroadcastManager: React.FC = () => {
   const [newAutoEventType, setNewAutoEventType] = useState('new_devotional');
   const [newAutoType, setNewAutoType] = useState<'broadcast' | 'daily' | 'fellowship' | 'prayer' | 'devotional'>('devotional');
   const [newAutoTimeOfDay, setNewAutoTimeOfDay] = useState('06:00');
+  const [newAutoTargetGroup, setNewAutoTargetGroup] = useState<NotificationAudienceGroup>('all');
+  const [newAutoTtlHours, setNewAutoTtlHours] = useState<number>(72);
   const [isSavingAutoRule, setIsSavingAutoRule] = useState(false);
 
   // 1-second ticker for real-time countdown clocks
@@ -126,6 +162,8 @@ export const AdminBroadcastManager: React.FC = () => {
   const [instantTitle, setInstantTitle] = useState('');
   const [instantBody, setInstantBody] = useState('');
   const [instantType, setInstantType] = useState<'broadcast' | 'daily' | 'fellowship' | 'prayer'>('broadcast');
+  const [instantTargetGroup, setInstantTargetGroup] = useState<NotificationAudienceGroup>('all');
+  const [instantTtlHours, setInstantTtlHours] = useState<number>(72);
   const [instantDevotionalId, setInstantDevotionalId] = useState('');
   const [isSendingInstant, setIsSendingInstant] = useState(false);
 
@@ -135,6 +173,8 @@ export const AdminBroadcastManager: React.FC = () => {
   const [timerTitle, setTimerTitle] = useState('');
   const [timerBody, setTimerBody] = useState('');
   const [timerType, setTimerType] = useState<'broadcast' | 'daily' | 'fellowship' | 'prayer'>('broadcast');
+  const [timerTargetGroup, setTimerTargetGroup] = useState<NotificationAudienceGroup>('all');
+  const [timerTtlHours, setTimerTtlHours] = useState<number>(72);
   const [timerPresetMinutes, setTimerPresetMinutes] = useState<number>(15);
   const [timerCustomDate, setTimerCustomDate] = useState<Date>(new Date(Date.now() + 15 * 60 * 1000));
   const [timerMode, setTimerMode] = useState<'preset' | 'custom'>('preset');
@@ -147,6 +187,8 @@ export const AdminBroadcastManager: React.FC = () => {
   const [recTitle, setRecTitle] = useState('');
   const [recBody, setRecBody] = useState('');
   const [recType, setRecType] = useState<'broadcast' | 'daily' | 'fellowship' | 'prayer'>('daily');
+  const [recTargetGroup, setRecTargetGroup] = useState<NotificationAudienceGroup>('all');
+  const [recTtlHours, setRecTtlHours] = useState<number>(24);
   const [recFrequency, setRecFrequency] = useState<'daily' | 'weekly' | 'custom_hours'>('daily');
   const [recTimeOfDay, setRecTimeOfDay] = useState('07:00');
   const [recDaysOfWeek, setRecDaysOfWeek] = useState<number[]>([0]); // Sunday default
@@ -185,13 +227,14 @@ export const AdminBroadcastManager: React.FC = () => {
   }, [schedules]);
 
   const broadcastHistory = useMemo(() => {
+    const sourceList = allGlobalBroadcasts && allGlobalBroadcasts.length > 0 ? allGlobalBroadcasts : notifications;
     const seen = new Set<string>();
-    return notifications.filter((n) => {
+    return sourceList.filter((n) => {
       if (!n || !n.id || seen.has(n.id)) return false;
       seen.add(n.id);
       return true;
     });
-  }, [notifications]);
+  }, [allGlobalBroadcasts, notifications]);
 
   // Paginated Slices
   const totalHistoryPages = Math.max(1, Math.ceil(broadcastHistory.length / HISTORY_PAGE_SIZE));
@@ -270,14 +313,29 @@ export const AdminBroadcastManager: React.FC = () => {
 
   // Clear All Broadcast History Action
   const handleClearAllLogs = async () => {
-    if (!window.confirm("Are you sure you want to clear all notification broadcast history? All automatic and recurring ministry triggers will be completely preserved.")) {
+    if (!confirmClearAllLogs) {
+      setConfirmClearAllLogs(true);
       return;
     }
+    setConfirmClearAllLogs(false);
     setIsClearingAll(true);
     const res = await clearAllBroadcastHistory();
     setIsClearingAll(false);
     setHistoryPage(1);
     setStatusNotice(`Purged ${res.clearedCount} broadcast history records. All automatic notification rules preserved.`);
+    setTimeout(() => setStatusNotice(null), 4000);
+  };
+
+  // Flush offline outgoing broadcasts
+  const handleFlushOutbox = async () => {
+    setIsFlushingOutbox(true);
+    const flushed = await flushOutgoingQueue();
+    setIsFlushingOutbox(false);
+    setStatusNotice(
+      flushed > 0
+        ? `Dispatched ${flushed} queued broadcast(s) now that connectivity resumed.`
+        : 'Outbox check finished. Broadcasts will automatically send once online.'
+    );
     setTimeout(() => setStatusNotice(null), 4000);
   };
 
@@ -296,6 +354,8 @@ export const AdminBroadcastManager: React.FC = () => {
       autoEventType: newAutoEventType,
       type: newAutoType as any,
       timeOfDay: ['morning_manna', 'evening_watch', 'midday_pause'].includes(newAutoEventType) ? newAutoTimeOfDay : undefined,
+      targetGroup: newAutoTargetGroup,
+      ttlHours: newAutoTtlHours,
       createdBy: user?.displayName || 'Ministry Overseer',
     });
     setIsSavingAutoRule(false);
@@ -321,10 +381,17 @@ export const AdminBroadcastManager: React.FC = () => {
     }
 
     setIsSendingInstant(true);
+    const expiresAt =
+      instantTtlHours > 0
+        ? new Date(Date.now() + instantTtlHours * 3600000).toISOString()
+        : undefined;
     const res = await broadcastNotification({
       title: instantTitle.trim(),
       body: instantBody.trim(),
       type: instantType,
+      targetGroup: instantTargetGroup,
+      ttlHours: instantTtlHours > 0 ? instantTtlHours : undefined,
+      expiresAt,
       devotionalId: instantDevotionalId || undefined,
       createdBy: user?.displayName || 'Ministry Overseer',
     });
@@ -334,7 +401,14 @@ export const AdminBroadcastManager: React.FC = () => {
       setInstantTitle('');
       setInstantBody('');
       setInstantDevotionalId('');
-      setStatusNotice('Push broadcast sent instantly with live audio chime!');
+      setStatusNotice(
+        res.queuedOffline
+          ? 'Saved to offline outbox! Will broadcast to disciple devices automatically once connected.'
+          : `Push broadcast sent to ${AUDIENCE_LABEL_MAP[instantTargetGroup] || 'All Disciples'} with live audio chime!`
+      );
+      setTimeout(() => setStatusNotice(null), 5000);
+    } else {
+      setStatusNotice(res.error || 'Could not dispatch broadcast. Saved for retry.');
       setTimeout(() => setStatusNotice(null), 4000);
     }
   };
@@ -363,6 +437,8 @@ export const AdminBroadcastManager: React.FC = () => {
       type: timerType,
       delayMinutes,
       scheduledAt: scheduledAtIso,
+      targetGroup: timerTargetGroup,
+      ttlHours: timerTtlHours,
       devotionalId: timerDevotionalId || undefined,
       createdBy: user?.displayName || 'Ministry Overseer',
     });
@@ -404,6 +480,8 @@ export const AdminBroadcastManager: React.FC = () => {
       body: recBody.trim(),
       type: recType,
       recurrence: recurrenceRule,
+      targetGroup: recTargetGroup,
+      ttlHours: recTtlHours,
       devotionalId: recDevotionalId || undefined,
       createdBy: user?.displayName || 'Ministry Overseer',
     });
@@ -442,15 +520,15 @@ export const AdminBroadcastManager: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 w-full max-w-full overflow-hidden">
+    <div className="space-y-6 w-full max-w-full overflow-x-clip">
       {/* Device & Push Status Banner */}
-      <div className="p-4 rounded-2xl bg-gradient-to-r from-[#5E72E4]/10 via-[#2DCE89]/10 to-indigo-500/10 dark:from-neutral-900 dark:to-neutral-900 border border-[#5E72E4]/20 dark:border-neutral-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
-        <div className="flex items-center gap-3">
+      <div className="p-3.5 sm:p-4 rounded-2xl bg-gradient-to-r from-[#5E72E4]/10 via-[#2DCE89]/10 to-indigo-500/10 dark:from-neutral-900 dark:to-neutral-900 border border-[#5E72E4]/20 dark:border-neutral-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-[#5E72E4] text-white flex items-center justify-center shrink-0 shadow-sm">
             <Bell className="w-5 h-5" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-bold text-sm text-[#172B4D] dark:text-white">
                 Admin Notification Automation Hub
               </h3>
@@ -459,12 +537,24 @@ export const AdminBroadcastManager: React.FC = () => {
               </span>
             </div>
             <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
-              Timer triggers, recurring schedules, and automatic ministry events for disciples
+              Per-user isolated groups, custom broadcasts, timer triggers &amp; recurring rules
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          {outgoingQueueCount > 0 && (
+            <button
+              type="button"
+              onClick={handleFlushOutbox}
+              disabled={isFlushingOutbox}
+              className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isFlushingOutbox ? 'animate-spin' : ''}`} />
+              <span>Retry Outbox ({outgoingQueueCount})</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleClearTestNotifications}
@@ -486,7 +576,7 @@ export const AdminBroadcastManager: React.FC = () => {
             title="Play chime and send test alert"
           >
             <Volume2 className="w-3.5 h-3.5 text-[#5E72E4]" />
-            <span>Test Sound & Push</span>
+            <span>Test Sound &amp; Push</span>
           </button>
 
           {permission !== 'granted' && (
@@ -684,6 +774,42 @@ export const AdminBroadcastManager: React.FC = () => {
             />
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                Target Audience Group
+              </label>
+              <select
+                value={instantTargetGroup}
+                onChange={(e) => setInstantTargetGroup(e.target.value as NotificationAudienceGroup)}
+                className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+              >
+                {AUDIENCE_GROUP_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                Alert Freshness / Expiry
+              </label>
+              <select
+                value={instantTtlHours}
+                onChange={(e) => setInstantTtlHours(parseInt(e.target.value, 10))}
+                className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+              >
+                {EXPIRATION_TTL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
               Link to Specific Devotional (Optional)
@@ -733,9 +859,9 @@ export const AdminBroadcastManager: React.FC = () => {
             ))}
           </div>
 
-          <div className="pt-4 border-t border-neutral-100 dark:border-neutral-800 flex items-center justify-between">
+          <div className="pt-4 border-t border-neutral-100 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span className="text-[11px] text-neutral-500 font-medium">
-              Triggers web push, Android/iOS device banners, and reverent dual chime
+              Delivers only to matching active users — never sent to dormant or post-dated new signups
             </span>
             <MotionButton
               id="instant-broadcast-submit-btn"
@@ -744,7 +870,7 @@ export const AdminBroadcastManager: React.FC = () => {
               variant="ministry-red"
               size="md"
               icon={<Send className="w-3.5 h-3.5 text-white" />}
-              label={isSendingInstant ? 'Dispatching...' : 'Broadcast to All Disciples'}
+              label={isSendingInstant ? 'Dispatching...' : `Send to ${AUDIENCE_LABEL_MAP[instantTargetGroup] || 'All Disciples'}`}
             />
           </div>
         </form>
@@ -890,9 +1016,44 @@ export const AdminBroadcastManager: React.FC = () => {
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-between">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                  Target Audience Group
+                </label>
+                <select
+                  value={timerTargetGroup}
+                  onChange={(e) => setTimerTargetGroup(e.target.value as NotificationAudienceGroup)}
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+                >
+                  {AUDIENCE_GROUP_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                  Alert Freshness / Expiry
+                </label>
+                <select
+                  value={timerTtlHours}
+                  onChange={(e) => setTimerTtlHours(parseInt(e.target.value, 10))}
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+                >
+                  {EXPIRATION_TTL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="text-[11px] text-neutral-500 font-medium">
-                Timers are saved securely and will send on schedule even if you close this page
+                Timers are saved to Firestore &amp; backend engine and send on schedule even if you close this page
               </span>
               <MotionButton
                 type="submit"
@@ -1195,7 +1356,42 @@ export const AdminBroadcastManager: React.FC = () => {
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-between">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                  Target Audience Group
+                </label>
+                <select
+                  value={recTargetGroup}
+                  onChange={(e) => setRecTargetGroup(e.target.value as NotificationAudienceGroup)}
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+                >
+                  {AUDIENCE_GROUP_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                  Alert Freshness / Expiry
+                </label>
+                <select
+                  value={recTtlHours}
+                  onChange={(e) => setRecTtlHours(parseInt(e.target.value, 10))}
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white outline-none focus:border-[#5E72E4]"
+                >
+                  {EXPIRATION_TTL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="text-[11px] text-neutral-500 font-medium">
                 Recurring engine continuously recalculates next trigger time upon each fire
               </span>
@@ -1425,7 +1621,7 @@ export const AdminBroadcastManager: React.FC = () => {
                         </div>
 
                         {/* Rule Controls */}
-                        <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
                           <button
                             type="button"
                             onClick={() => {
@@ -1476,20 +1672,38 @@ export const AdminBroadcastManager: React.FC = () => {
                             {isEnabled ? 'Disable' : 'Enable'}
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (window.confirm(`Delete automatic rule "${rule.title}"?`)) {
-                                deleteSchedule(rule.id);
-                                setStatusNotice(`Removed automatic trigger rule.`);
-                                setTimeout(() => setStatusNotice(null), 3000);
-                              }
-                            }}
-                            className="p-1.5 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950 text-neutral-400 hover:text-rose-600 transition-colors cursor-pointer"
-                            title="Delete automatic rule"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteRuleId === rule.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  deleteSchedule(rule.id);
+                                  setConfirmDeleteRuleId(null);
+                                  setStatusNotice(`Removed automatic trigger rule.`);
+                                  setTimeout(() => setStatusNotice(null), 3000);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteRuleId(null)}
+                                className="px-2 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 text-[11px] font-bold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteRuleId(rule.id)}
+                              className="p-1.5 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950 text-neutral-400 hover:text-rose-600 transition-colors cursor-pointer"
+                              title="Delete automatic rule"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1516,18 +1730,18 @@ export const AdminBroadcastManager: React.FC = () => {
       {/* 5. HISTORY & LOGS TAB (WITH PAGINATION & TEST CLEAR) */}
       {/* ========================================================= */}
       {activeTab === 'history' && (
-        <div className="p-5 sm:p-6 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm space-y-4">
+        <div className="p-4 sm:p-6 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-neutral-100 dark:border-neutral-800">
             <div>
               <h4 className="font-bold text-sm text-[#172B4D] dark:text-white">
-                Notification Dispatch History & Logs ({broadcastHistory.length})
+                Notification Dispatch History &amp; Logs ({broadcastHistory.length})
               </h4>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Chronological list of all broadcasted notifications and event triggers
+                Chronological log of global broadcasts and event triggers
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handleClearTestNotifications}
@@ -1539,21 +1753,41 @@ export const AdminBroadcastManager: React.FC = () => {
                 <span>{isClearingTests ? 'Purging...' : 'Clear Test Notifications'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={handleClearAllLogs}
-                disabled={isClearingAll || broadcastHistory.length === 0}
-                className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-bold text-neutral-700 dark:text-neutral-300 border border-neutral-300 dark:border-neutral-700 flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="Wipe entire broadcast dispatch history (preserves automatic & recurring rules)"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>{isClearingAll ? 'Clearing...' : 'Clear All Logs'}</span>
-              </button>
+              {confirmClearAllLogs ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleClearAllLogs}
+                    disabled={isClearingAll}
+                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {isClearingAll ? 'Clearing...' : 'Confirm Clear All'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAllLogs(false)}
+                    className="px-2.5 py-1.5 rounded-xl bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleClearAllLogs}
+                  disabled={isClearingAll || broadcastHistory.length === 0}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-bold text-neutral-700 dark:text-neutral-300 border border-neutral-300 dark:border-neutral-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  title="Wipe entire broadcast dispatch history (preserves automatic & recurring rules)"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{isClearingAll ? 'Clearing...' : 'Clear All Logs'}</span>
+                </button>
+              )}
             </div>
           </div>
 
           {broadcastHistory.length === 0 ? (
-            <div className="p-10 text-center rounded-xl border border-dashed border-neutral-200 dark:border-neutral-800 text-neutral-400">
+            <div className="p-8 sm:p-10 text-center rounded-xl border border-dashed border-neutral-200 dark:border-neutral-800 text-neutral-400">
               <CheckCircle2 className="w-10 h-10 mx-auto mb-2 text-emerald-500 opacity-60" />
               <p className="text-sm font-bold text-neutral-700 dark:text-neutral-200">
                 Notification Feed is Clean
@@ -1570,18 +1804,21 @@ export const AdminBroadcastManager: React.FC = () => {
                   className="p-3.5 rounded-xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700 text-xs hover:border-[#5E72E4]/40 transition-colors flex items-start justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-neutral-900 dark:text-white">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-neutral-900 dark:text-white break-words">
                         {n.title}
                       </span>
                       <span className="text-[10px] text-neutral-400 font-mono shrink-0">
                         {new Date(n.createdAt).toLocaleDateString()} {new Date(n.createdAt).toLocaleTimeString()}
                       </span>
                     </div>
-                    <p className="text-neutral-600 dark:text-neutral-300 mt-1">{n.body}</p>
-                    <div className="mt-2 flex items-center gap-2 text-[10px] text-neutral-400">
+                    <p className="text-neutral-600 dark:text-neutral-300 mt-1 break-words">{n.body}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] text-neutral-400">
                       <span className="uppercase font-bold text-[#5E72E4] bg-[#5E72E4]/10 px-1.5 py-0.5 rounded">
                         {n.type}
+                      </span>
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
+                        Group: {AUDIENCE_LABEL_MAP[n.targetGroup || 'all'] || n.targetGroup || 'All'}
                       </span>
                       {n.createdBy && <span>• Source: {n.createdBy}</span>}
                     </div>
@@ -1591,12 +1828,12 @@ export const AdminBroadcastManager: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await deleteNotification(n.id);
-                      setStatusNotice(`Removed notification: "${n.title}"`);
+                      await adminDeleteBroadcast(n.id);
+                      setStatusNotice(`Removed broadcast: "${n.title}"`);
                       setTimeout(() => setStatusNotice(null), 3000);
                     }}
                     className="p-1.5 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950 text-neutral-400 hover:text-rose-600 transition-colors cursor-pointer shrink-0"
-                    title="Delete notification from log"
+                    title="Delete broadcast globally"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1700,7 +1937,7 @@ export const AdminBroadcastManager: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
                     Notification Category
@@ -1715,6 +1952,40 @@ export const AdminBroadcastManager: React.FC = () => {
                     <option value="prayer">Prayer</option>
                     <option value="fellowship">Fellowship</option>
                     <option value="broadcast">Broadcast</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                    Target Audience Group
+                  </label>
+                  <select
+                    value={newAutoTargetGroup}
+                    onChange={(e) => setNewAutoTargetGroup(e.target.value as NotificationAudienceGroup)}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white"
+                  >
+                    {AUDIENCE_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
+                    Alert Freshness / Expiry
+                  </label>
+                  <select
+                    value={newAutoTtlHours}
+                    onChange={(e) => setNewAutoTtlHours(parseInt(e.target.value, 10))}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white"
+                  >
+                    {EXPIRATION_TTL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 

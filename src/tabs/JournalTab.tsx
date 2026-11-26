@@ -180,7 +180,7 @@ export const JournalTab: React.FC = () => {
 
         {/* Entry Creation Form */}
         {isCreating && (
-          <div className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.06)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
+          <div className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.06)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-[#E9ECEF] dark:border-neutral-800">
               <span className="text-xs font-extrabold uppercase tracking-wider text-[#5E72E4] font-mono">
                 New Journal Reflection
@@ -323,11 +323,11 @@ export const JournalTab: React.FC = () => {
               {paginatedEntries.map((entry) => (
                 <div
                   key={entry.id}
-                  className="p-5 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] hover:border-[#5E72E4]/50 transition-all duration-200 group/card"
+                  className="p-4 sm:p-6 rounded-[24px] border border-slate-200/90 dark:border-neutral-800 bg-gradient-to-br from-[#FFFFFF] via-[#F8FAFC] to-[#F1F5F9] dark:from-[#080E1B] dark:via-[#101C33] dark:to-[#04070D] text-neutral-950 dark:text-white shadow-[0_10px_35px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.5)] hover:border-[#5E72E4]/50 transition-all duration-200 group/card"
                 >
                   {/* Author profile details & Actions header */}
-                  <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-neutral-100 dark:border-neutral-800">
-                    <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pb-3 mb-3 border-b border-neutral-100 dark:border-neutral-800">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       {user?.photoUrl ? (
                         <img
                           src={user.photoUrl}
@@ -339,8 +339,8 @@ export const JournalTab: React.FC = () => {
                           {user?.displayName ? user.displayName.charAt(0).toUpperCase() : 'D'}
                         </div>
                       )}
-                      <div>
-                        <span className="text-xs font-bold text-neutral-800 dark:text-neutral-200 block leading-tight">
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-neutral-800 dark:text-neutral-200 block leading-tight truncate">
                           {user?.displayName || 'My Private Sanctuary'}
                         </span>
                         <span className="text-[10px] text-neutral-400">
@@ -435,9 +435,9 @@ export const JournalTab: React.FC = () => {
                     </div>
                   )}
 
-                  <div className="mt-4 pt-3 border-t border-neutral-100 dark:border-neutral-800 flex items-center justify-between text-[11px]">
+                  <div className="mt-4 pt-3 border-t border-neutral-100 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <div className="flex items-center gap-1.5 text-neutral-600 dark:text-neutral-400 font-medium">
-                      <Calendar className="w-3.5 h-3.5" />
+                      <Calendar className="w-3.5 h-3.5 shrink-0" />
                       <span>
                         {new Date(entry.createdAt).toLocaleDateString(undefined, {
                           month: 'short',
@@ -446,7 +446,7 @@ export const JournalTab: React.FC = () => {
                         })}
                       </span>
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                       <button
                         type="button"
                         onClick={() => setEditingEntry(entry)}
@@ -456,7 +456,7 @@ export const JournalTab: React.FC = () => {
                         <span>Edit Journal</span>
                       </button>
                       <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                         <span>Encrypted & Private</span>
                       </div>
                     </div>

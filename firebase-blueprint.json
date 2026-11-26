@@ -155,6 +155,35 @@
             "createdAt": { "type": "timestamp", "required": true },
             "updatedAt": { "type": "timestamp", "required": true }
           }
+        },
+        "notifications": {
+          "collection": "notifications",
+          "description": "Individual user-scoped notifications (milestones, personal alerts, direct messages).",
+          "fields": {
+            "title": { "type": "string", "required": true },
+            "body": { "type": "string", "required": true },
+            "type": { "type": "string", "required": true },
+            "read": { "type": "boolean", "required": false },
+            "devotionalId": { "type": "string", "required": false },
+            "expiresAt": { "type": "string", "required": false },
+            "createdAt": { "type": "timestamp", "required": true },
+            "createdBy": { "type": "string", "required": false }
+          }
+        },
+        "notificationMeta": {
+          "collection": "notificationMeta",
+          "description": "Per-user isolated notification read/archive/deleted state, group membership, and dormancy watermark.",
+          "fields": {
+            "readIds": { "type": "array", "required": false },
+            "archivedIds": { "type": "array", "required": false },
+            "deletedIds": { "type": "array", "required": false },
+            "resolvedActions": { "type": "object", "required": false },
+            "userGroup": { "type": "string", "required": false },
+            "joinWatermarkAt": { "type": "string", "required": false },
+            "dormancyClearedBeforeAt": { "type": "string", "required": false },
+            "lastActiveAt": { "type": "string", "required": false },
+            "updatedAt": { "type": "timestamp", "required": false }
+          }
         }
       }
     }

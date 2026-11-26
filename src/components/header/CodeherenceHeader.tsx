@@ -37,13 +37,13 @@ export function CodeherenceHeader({
 
   return (
     <header className="sticky top-0 z-40 w-full select-none bg-white/95 dark:bg-neutral-950/95 backdrop-blur-xl border-b border-[#E9ECEF] dark:border-neutral-800 shadow-[0_2px_12px_rgba(0,0,0,0.03)] transition-colors">
-      <div className="max-w-5xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+      <div className="max-w-5xl mx-auto px-3 sm:px-6 min-h-[3.5rem] py-1.5 sm:py-0 sm:h-16 flex items-center justify-between gap-1.5 sm:gap-4">
         {/* Left: Constant Brand Identity - Identical on all screens */}
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => onSelectTab("home")}
-            className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group"
+            className="flex items-center gap-2 sm:gap-2.5 min-w-0 text-left cursor-pointer group"
             aria-label="The Master's Discipleship Ministries"
           >
             <div className="relative flex-shrink-0">
@@ -52,7 +52,7 @@ export function CodeherenceHeader({
             </div>
 
             <div className="flex flex-col min-w-0 justify-center">
-              <h1 className="text-xs xs:text-sm sm:text-base md:text-lg font-extrabold text-[#172B4D] dark:text-white leading-tight break-words">
+              <h1 className="text-[11px] min-[360px]:text-xs sm:text-base md:text-lg font-extrabold text-[#172B4D] dark:text-white leading-tight break-words">
                 The Master's Discipleship Ministries
               </h1>
             </div>
@@ -60,7 +60,7 @@ export function CodeherenceHeader({
         </div>
 
         {/* Right: Constant Header Controls - Identical on all screens */}
-        <div className="flex items-center gap-2 sm:gap-3 flex-shrink-0">
+        <div className="flex items-center gap-1 sm:gap-3 flex-shrink-0">
           {/* Desktop Navigation Links (Pill layout) */}
           <div className="hidden lg:flex items-center gap-1 bg-[#F8F9FA] dark:bg-neutral-900 border border-[#CAD1D7]/60 dark:border-neutral-800 p-1 rounded-full">
             {tabs.map(({ id, label, icon: Icon }) => {

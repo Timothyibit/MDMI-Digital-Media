@@ -3,14 +3,18 @@ import { UserProfile, DailyActivityItem, ReadingSessionRecord } from '../types';
 import { useJournalStore } from './useJournalStore';
 import { useBookmarkStore } from './useBookmarkStore';
 import { useDevotionalStore } from './useDevotionalStore';
-import { Capacitor } from '@capacitor/core';
+import { useNotificationStore } from './useNotificationStore';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { diagnosticLogger } from '../services/loggerService';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   auth,
   db,
   googleProvider,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithCredential,
   fbSignInAnonymously,
   linkWithPopup,
@@ -48,7 +52,7 @@ interface AuthState {
   error: string | null;
   initialize: () => void;
   signInAnonymously: () => Promise<void>;
-  signInWithGoogle: () => Promise<{ success: boolean; error?: string }>;
+  signInWithGoogle: () => Promise<{ success: boolean; error?: string; redirected?: boolean }>;
   registerWithEmail: (
     email: string,
     password: string,
@@ -78,6 +82,23 @@ interface AuthState {
 
 const STORAGE_KEY_USER = 'mdmi_user_profile';
 const STORAGE_KEY_GUEST_ID = 'mdmi_guest_uid';
+
+function withNetworkTimeout<T>(promise: Promise<T>, timeoutMs = 12000, label = 'Network request'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out on a slow connection. Please try again.`));
+    }, timeoutMs);
+    promise
+      .then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
 
 function formatLocalDate(d: Date): string {
   const year = d.getFullYear();
@@ -244,22 +265,26 @@ export const useAuthStore = create<AuthState>((set, get) => {
           parsed.email?.toLowerCase().trim() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
         const effectiveAdmin = parsed.role === 'admin' || isBootstrapEmail;
 
+        const initialUser: UserProfile = {
+          ...parsed,
+          role: effectiveAdmin ? 'admin' : 'user',
+        };
         set({
-          user: {
-            ...parsed,
-            role: effectiveAdmin ? 'admin' : 'user',
-          },
+          user: initialUser,
           isAdmin: effectiveAdmin,
           isLoading: false,
         });
+        useNotificationStore.getState().bindUserContext(initialUser);
       } else {
         const guest = createLocalGuest();
         localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(guest));
         set({ user: guest, isAdmin: false, isLoading: false });
+        useNotificationStore.getState().bindUserContext(guest);
       }
     } catch {
       const guest = createLocalGuest();
       set({ user: guest, isAdmin: false, isLoading: false });
+      useNotificationStore.getState().bindUserContext(guest);
     }
 
     // 2. Check for incoming Firebase Auth action codes in the URL (e.g. Email Verification links)
@@ -300,6 +325,29 @@ export const useAuthStore = create<AuthState>((set, get) => {
       } catch (paramErr) {
         console.warn('URL param parse notice:', paramErr);
       }
+    }
+
+    // 2b. Check pending Google Sign-In redirect result on mobile web browsers before anonymous sign-in runs
+    let redirectCheckPromise: Promise<void> = Promise.resolve();
+    if (typeof window !== 'undefined' && !Capacitor.isNativePlatform()) {
+      redirectCheckPromise = getRedirectResult(auth)
+        .then((res) => {
+          if (res?.user) {
+            diagnosticLogger.logInfo('Completed Google redirect sign-in on mobile web');
+          }
+        })
+        .catch((redirErr: any) => {
+          diagnosticLogger.logWarn('Google redirect result notice:', redirErr?.code || redirErr?.message);
+          if (redirErr?.code === 'auth/unauthorized-domain') {
+            set({
+              error: `Unauthorized domain (${window.location.hostname}). Please add this domain in Firebase Console > Authentication > Authorized domains, or sign in with Email & Password.`,
+            });
+          } else if (redirErr?.code === 'auth/network-request-failed') {
+            set({
+              error: 'Slow or offline network during Google sign-in. Please try again when connected.',
+            });
+          }
+        });
     }
 
     // 3. Attach Firebase Auth listener
@@ -363,6 +411,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
               isLoading: false,
               error: null,
             });
+            useNotificationStore.getState().bindUserContext(guestProfile);
             return;
           }
 
@@ -413,6 +462,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             attachUserRealtimeListener(fbUser.uid);
             useJournalStore.getState().initializeJournal(fbUser.uid);
             useBookmarkStore.getState().initializeBookmarks(fbUser.uid);
+            useNotificationStore.getState().bindUserContext(updatedProfile);
           } else {
             const finalRole: 'user' | 'admin' = isBootstrapAdmin ? 'admin' : 'user';
             const newProfile: UserProfile = {
@@ -453,12 +503,15 @@ export const useAuthStore = create<AuthState>((set, get) => {
             attachUserRealtimeListener(fbUser.uid);
             useJournalStore.getState().initializeJournal(fbUser.uid);
             useBookmarkStore.getState().initializeBookmarks(fbUser.uid);
+            useNotificationStore.getState().bindUserContext(newProfile);
           }
         } catch (err) {
           console.warn('Firestore user fetch notice (using cached state):', err);
           set({ isLoading: false });
         }
       } else {
+        await redirectCheckPromise;
+        if (auth.currentUser) return;
         // Attempt anonymous sign-in in the background
         try {
           await fbSignInAnonymously(auth);
@@ -466,6 +519,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
           console.info('Operating with local guest session.');
           const guest = get().user || createLocalGuest();
           set({ user: guest, isLoading: false });
+          useNotificationStore.getState().bindUserContext(guest);
         }
       }
     });
@@ -494,39 +548,83 @@ export const useAuthStore = create<AuthState>((set, get) => {
         (Capacitor.isNativePlatform() ||
           Capacitor.getPlatform() === 'android' ||
           Capacitor.getPlatform() === 'ios' ||
-          window.location.protocol === 'capacitor:' ||
-          (window.location.hostname === 'localhost' && window.location.port !== '3000'));
+          window.location.protocol === 'capacitor:');
+
+      const webClientId =
+        firebaseConfig.oAuthClientId ||
+        '266035394687-ds6c2dv728ndnn3s32umvqo9uoptc2km.apps.googleusercontent.com';
 
       if (isNative) {
+        let idToken: string | undefined;
+
+        // 1. Prefer native MdmiGoogleAuth plugin on Android (avoids scopes JSONArray crash & blocking tokeninfo HTTP call)
         try {
+          const MdmiGoogleAuth = registerPlugin<{
+            signIn: (opts?: { serverClientId?: string }) => Promise<{
+              idToken?: string;
+              email?: string;
+              displayName?: string;
+              photoUrl?: string;
+            }>;
+          }>('MdmiGoogleAuth');
+
+          const nativeResult = await MdmiGoogleAuth.signIn({ serverClientId: webClientId });
+          idToken = nativeResult?.idToken;
+        } catch (mdmiPluginErr: any) {
+          const errCode = String(mdmiPluginErr?.code || '');
+          const errMsg = String(mdmiPluginErr?.message || '').toLowerCase();
+          const isUnimplemented =
+            errCode === 'UNIMPLEMENTED' ||
+            errMsg.includes('not implemented') ||
+            errMsg.includes('unimplemented');
+
+          if (!isUnimplemented) {
+            throw mdmiPluginErr;
+          }
+
+          // 2. Fallback to @codetrix-studio/capacitor-google-auth (iOS or older APK binary) with awaited initialize + string scopes
           const { GoogleAuth } = await import('@codetrix-studio/capacitor-google-auth');
-          GoogleAuth.initialize({
-            clientId: '266035394687-ds6c2dv728ndnn3s32umvqo9uoptc2km.apps.googleusercontent.com',
-            serverClientId: '266035394687-ds6c2dv728ndnn3s32umvqo9uoptc2km.apps.googleusercontent.com',
-            scopes: ['profile', 'email'],
+          await GoogleAuth.initialize({
+            clientId: webClientId,
+            serverClientId: webClientId,
+            scopes: 'profile,email',
             grantOfflineAccess: false,
           } as any);
           const googleUser = await GoogleAuth.signIn();
-          const idToken = googleUser?.authentication?.idToken;
-          if (!idToken) {
-            throw new Error('Google Sign-In failed to retrieve native ID token.');
-          }
-          const credential = GoogleAuthProvider.credential(idToken);
-          const userCredential = await signInWithCredential(auth, credential);
-          fbUser = userCredential.user;
-        } catch (nativeErr: any) {
-          console.warn('Native GoogleAuth failed, attempting web OAuth popup fallback:', nativeErr);
-          diagnosticLogger.logWarn('Native GoogleAuth failed, trying browser popup fallback:', nativeErr?.message || nativeErr);
-          try {
-            const credential = await signInWithPopup(auth, googleProvider);
-            fbUser = credential.user;
-          } catch (webErr) {
-            throw nativeErr;
-          }
+          idToken = googleUser?.authentication?.idToken || (googleUser as any)?.idToken;
         }
+
+        if (!idToken) {
+          throw new Error('Google Sign-In failed to retrieve an authentication token.');
+        }
+
+        const credential = GoogleAuthProvider.credential(idToken);
+        const userCredential = await withNetworkTimeout(
+          signInWithCredential(auth, credential),
+          20000,
+          'Google account verification'
+        );
+        fbUser = userCredential.user;
       } else {
-        const credential = await signInWithPopup(auth, googleProvider);
-        fbUser = credential.user;
+        try {
+          const credential = await signInWithPopup(auth, googleProvider);
+          fbUser = credential.user;
+        } catch (popupErr: any) {
+          const code = popupErr?.code || '';
+          const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+          const canRedirectFallback =
+            !isInIframe &&
+            (code === 'auth/popup-blocked' ||
+              code === 'auth/operation-not-supported-in-this-environment' ||
+              code === 'auth/cancelled-popup-request');
+
+          if (canRedirectFallback) {
+            diagnosticLogger.logWarn('Mobile popup blocked/unsupported; switching to Google redirect flow:', code);
+            await signInWithRedirect(auth, googleProvider);
+            return { success: true, redirected: true };
+          }
+          throw popupErr;
+        }
       }
 
       const userEmail = (fbUser.email || '').toLowerCase().trim();
@@ -669,6 +767,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       attachUserRealtimeListener(fbUser.uid);
       useJournalStore.getState().initializeJournal(fbUser.uid);
       useBookmarkStore.getState().initializeBookmarks(fbUser.uid);
+      useNotificationStore.getState().bindUserContext(profile);
 
       set({
         user: profile,
@@ -679,24 +778,68 @@ export const useAuthStore = create<AuthState>((set, get) => {
       return { success: true };
     } catch (err: any) {
       console.warn('Google Sign-In Notice:', err);
+      const errCode = String(err?.code || '');
+      const errMsg = String(err?.message || '');
+      const lowerMsg = errMsg.toLowerCase();
+
       diagnosticLogger.logError('Google Sign-In failed on device', {
-        code: err?.code,
-        message: err?.message,
+        code: errCode,
+        message: errMsg,
       });
 
       if (
-        err?.message?.includes('cancel') ||
-        err?.message?.includes('12501') ||
-        err?.code === '12501' ||
-        err?.message?.includes('closed') ||
-        err?.message?.includes('popup-closed')
+        lowerMsg.includes('cancel') ||
+        lowerMsg.includes('12501') ||
+        errCode === '12501' ||
+        errCode === 'auth/popup-closed-by-user' ||
+        errCode === 'auth/user-cancelled'
       ) {
         set({ isLoading: false, error: null });
         return { success: false, error: 'Sign in was cancelled.' };
       }
 
-      // Friendly reverent error message without sensitive developer traces
-      const errorMessage = 'Unable to complete Google Sign-In at this time. Please try again or sign in with your Email & Password below.';
+      let errorMessage =
+        'Unable to complete Google Sign-In right now. Please try again or sign in with your Email & Password below.';
+
+      if (
+        errCode === 'auth/network-request-failed' ||
+        errCode === '7' ||
+        lowerMsg.includes('network') ||
+        lowerMsg.includes('timed out') ||
+        lowerMsg.includes('status 7')
+      ) {
+        errorMessage =
+          'Network connection is slow or offline. Please check your mobile internet and try again.';
+      } else if (errCode === 'auth/popup-blocked' || lowerMsg.includes('popup-blocked')) {
+        errorMessage =
+          'Your mobile browser blocked the Google sign-in popup. Please allow popups for this site or sign in with Email & Password below.';
+      } else if (
+        errCode === 'auth/unauthorized-domain' ||
+        lowerMsg.includes('unauthorized-domain')
+      ) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        errorMessage = `This domain (${host}) is not authorized for Google Sign-In yet. Please sign in with Email & Password below.`;
+      } else if (errCode === 'auth/operation-not-allowed') {
+        errorMessage =
+          'Google Sign-In is currently disabled in Firebase Authentication. Please sign in with Email & Password below.';
+      } else if (errCode === 'auth/account-exists-with-different-credential') {
+        errorMessage =
+          'An account already exists for this email using a password. Please sign in with your Email & Password below.';
+      } else if (
+        errCode === '10' ||
+        errCode === '12500' ||
+        lowerMsg.includes('status 10') ||
+        lowerMsg.includes('status 12500') ||
+        lowerMsg.includes('developer_error')
+      ) {
+        errorMessage =
+          'Google Sign-In Play Services configuration mismatch on this build (code ' +
+          (errCode || '10') +
+          '). Please update the app or sign in with Email & Password below.';
+      } else if (errCode === 'auth/web-storage-unsupported' || errCode === 'auth/operation-not-supported-in-this-environment') {
+        errorMessage =
+          'This mobile browser restricts Google Sign-In storage or popups. Open in Chrome/Safari or sign in with Email & Password below.';
+      }
 
       set({ isLoading: false, error: errorMessage });
       return { success: false, error: errorMessage };
@@ -709,7 +852,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
     const cleanName = displayName.trim() || 'Devoted Disciple';
 
     try {
-      const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      const userCredential = await withNetworkTimeout(
+        createUserWithEmailAndPassword(auth, cleanEmail, password),
+        14000,
+        'Account registration'
+      );
       const fbUser = userCredential.user;
 
       try {
@@ -720,7 +867,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
       let verificationSent = false;
       try {
-        await sendEmailVerification(fbUser);
+        await withNetworkTimeout(sendEmailVerification(fbUser), 10000, 'Verification email');
         verificationSent = true;
       } catch (verErr) {
         console.warn('Verification email dispatch notice:', verErr);
@@ -762,12 +909,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
       };
 
       try {
-        await setDoc(doc(db, 'users', fbUser.uid), newProfile);
+        await withNetworkTimeout(setDoc(doc(db, 'users', fbUser.uid), newProfile), 8000, 'Profile save');
       } catch (firestoreErr) {
         console.warn('Firestore profile registration notice:', firestoreErr);
       }
 
       localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(newProfile));
+      useNotificationStore.getState().bindUserContext(newProfile);
       set({
         user: newProfile,
         isAdmin: finalRole === 'admin',
@@ -787,6 +935,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
         errorMsg = 'Password should be at least 6 characters.';
       } else if (err.code === 'auth/invalid-email') {
         errorMsg = 'Please enter a valid email address.';
+      } else if (err.code === 'auth/network-request-failed') {
+        errorMsg = 'Network connection is unstable. Please check your internet and try again.';
       } else if (err.message) {
         errorMsg = err.message;
       }
@@ -800,14 +950,18 @@ export const useAuthStore = create<AuthState>((set, get) => {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
-      const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      const userCredential = await withNetworkTimeout(
+        signInWithEmailAndPassword(auth, cleanEmail, password),
+        14000,
+        'Sign-in'
+      );
       const fbUser = userCredential.user;
       const isBootstrapAdmin = cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
 
       // Check /admins/{uid}
       let hasAdminDoc = false;
       try {
-        const adminDocSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+        const adminDocSnap = await withNetworkTimeout(getDoc(doc(db, 'admins', fbUser.uid)), 6000, 'Admin lookup');
         if (adminDocSnap.exists()) {
           hasAdminDoc = true;
         }
@@ -834,8 +988,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       let profile: UserProfile;
 
       try {
-        const userDocSnap = await getDoc(userDocRef);
-        const prev = get().user;
+        const userDocSnap = await withNetworkTimeout(getDoc(userDocRef), 7000, 'Profile fetch');
 
         if (userDocSnap.exists()) {
           const snapData = userDocSnap.data() as UserProfile;
@@ -858,13 +1011,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
             lastReadAt: snapData.lastReadAt || null,
           };
 
-          await updateDoc(userDocRef, {
+          updateDoc(userDocRef, {
             displayName: profile.displayName,
             email: cleanEmail,
             role: finalRole,
             isAnonymous: false,
             emailVerified: fbUser.emailVerified,
-          });
+          }).catch(() => {});
         } else {
           const finalRole: 'user' | 'admin' = isBootstrapAdmin ? 'admin' : 'user';
           profile = {
@@ -884,7 +1037,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             reminderTime: '07:00',
             createdAt: new Date().toISOString(),
           };
-          await setDoc(userDocRef, profile);
+          setDoc(userDocRef, profile).catch(() => {});
         }
       } catch {
         const finalRole: 'user' | 'admin' = isBootstrapAdmin ? 'admin' : 'user';
@@ -908,6 +1061,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       }
 
       localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(profile));
+      useNotificationStore.getState().bindUserContext(profile);
       set({
         user: profile,
         isAdmin: profile.role === 'admin',
@@ -931,6 +1085,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
         errorMsg = 'Please enter a valid email address.';
       } else if (err.code === 'auth/too-many-requests') {
         errorMsg = 'Access temporarily locked due to many failed attempts. Try again later or reset password.';
+      } else if (err.code === 'auth/network-request-failed') {
+        errorMsg = 'Network connection is unstable or slow. Please check your internet and try again.';
       } else if (err.message) {
         errorMsg = err.message;
       }
@@ -946,7 +1102,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     }
 
     try {
-      await sendPasswordResetEmail(auth, cleanEmail);
+      await withNetworkTimeout(sendPasswordResetEmail(auth, cleanEmail), 12000, 'Password reset');
       return { success: true };
     } catch (err: any) {
       console.warn('Password reset error:', err);
@@ -955,6 +1111,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
         errorMsg = 'No registered disciple found with that email address.';
       } else if (err.code === 'auth/invalid-email') {
         errorMsg = 'Please enter a valid email address.';
+      } else if (err.code === 'auth/network-request-failed') {
+        errorMsg = 'Slow or offline network. Please try again when connected.';
       } else if (err.message) {
         errorMsg = err.message;
       }
@@ -974,23 +1132,32 @@ export const useAuthStore = create<AuthState>((set, get) => {
           url: window.location.origin,
           handleCodeInApp: true,
         };
-        await sendEmailVerification(currentFbUser, actionCodeSettings);
+        await withNetworkTimeout(
+          sendEmailVerification(currentFbUser, actionCodeSettings),
+          12000,
+          'Verification email'
+        );
       } else {
-        await sendEmailVerification(currentFbUser);
+        await withNetworkTimeout(sendEmailVerification(currentFbUser), 12000, 'Verification email');
       }
       return { success: true };
     } catch (err: any) {
       console.info('Retrying verification email without actionCodeSettings URL:', err);
       try {
-        await sendEmailVerification(currentFbUser);
+        await withNetworkTimeout(sendEmailVerification(currentFbUser), 10000, 'Verification retry');
         return { success: true };
       } catch (fallbackErr: any) {
         console.warn('Resend verification error:', fallbackErr);
+        const msg =
+          fallbackErr?.code === 'auth/too-many-requests'
+            ? 'Please wait 1 minute before requesting another verification link.'
+            : fallbackErr?.code === 'auth/network-request-failed'
+            ? 'Network connection is weak or offline. Please retry once connected.'
+            : fallbackErr?.message ||
+              'Failed to dispatch verification email. Please check your network and try again in 1 minute.';
         return {
           success: false,
-          error:
-            fallbackErr.message ||
-            'Failed to dispatch verification email. Please check your network and try again in 1 minute.',
+          error: msg,
         };
       }
     }
@@ -1001,13 +1168,14 @@ export const useAuthStore = create<AuthState>((set, get) => {
     if (!currentFbUser) return false;
 
     try {
-      await currentFbUser.reload();
+      await withNetworkTimeout(currentFbUser.reload(), 10000, 'Verification check');
       const isVerified = currentFbUser.emailVerified;
       const currentProfile = get().user;
       if (currentProfile && currentProfile.emailVerified !== isVerified) {
         const updated = { ...currentProfile, emailVerified: isVerified };
         localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
         set({ user: updated });
+        useNotificationStore.getState().bindUserContext(updated);
         try {
           await updateDoc(doc(db, 'users', currentFbUser.uid), { emailVerified: isVerified });
         } catch {
@@ -1058,6 +1226,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     }
 
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updatedUser));
+    useNotificationStore.getState().bindUserContext(updatedUser);
     set({ user: updatedUser, isAdmin: targetRole === 'admin' });
     return { success: true };
   },
@@ -1076,6 +1245,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     useBookmarkStore.getState().resetBookmarks();
     const freshGuest = createLocalGuest();
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(freshGuest));
+    useNotificationStore.getState().bindUserContext(freshGuest);
     set({ user: freshGuest, isAdmin: false });
   },
 
@@ -1318,6 +1488,15 @@ export const useAuthStore = create<AuthState>((set, get) => {
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updatedUser));
     set({ user: updatedUser });
 
+    // Trigger personal streak milestone alert in user's isolated inbox
+    if (milestone) {
+      useNotificationStore.getState().triggerAutoNotification('streak_milestone', {
+        streak: milestone,
+        name: current.displayName || 'Disciple',
+        uid: current.uid,
+      }).catch(() => {});
+    }
+
     // Persist to Firestore
     if (auth.currentUser && auth.currentUser.uid === current.uid) {
       try {
@@ -1453,6 +1632,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
     set({ user: updated });
+    useNotificationStore.getState().bindUserContext(updated);
 
     // Sync with Firebase Auth user profile if active
     if (auth.currentUser) {

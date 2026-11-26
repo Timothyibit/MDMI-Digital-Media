@@ -96,7 +96,6 @@ export const NotificationDetailModal: React.FC<NotificationDetailModalProps> = (
 
   const handlePrayerAgree = () => {
     resolveAction(notif.id, 'pray_agree', 'Prayed in Agreement');
-    useNotificationStore.getState().triggerTestNotification();
   };
 
   // Format readable full date & time

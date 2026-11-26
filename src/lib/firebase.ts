@@ -3,6 +3,8 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInAnonymously as fbSignInAnonymously,
   linkWithPopup,
   signOut as fbSignOut,
@@ -19,6 +21,10 @@ import {
 
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore,
   collection,
   doc,
   getDoc,
@@ -46,26 +52,43 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-// Initialize Firestore (support named database if specified in config)
-export const db = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(app);
+// Initialize Firestore with persistent offline/slow-network cache (support named database if specified in config)
+let firestoreInstance: Firestore;
+try {
+  firestoreInstance = initializeFirestore(
+    app,
+    {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    },
+    firebaseConfig.firestoreDatabaseId || undefined
+  );
+} catch {
+  firestoreInstance = firebaseConfig.firestoreDatabaseId
+    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+    : getFirestore(app);
+}
+export const db = firestoreInstance;
 
-// Test connection on boot
+// Test connection on boot without blocking slow networks
 export async function testFirestoreConnection(): Promise<boolean> {
   try {
-    await getDocFromServer(doc(db, 'appConfig', 'homeLayout'));
+    await Promise.race([
+      getDocFromServer(doc(db, 'appConfig', 'homeLayout')),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('network timeout')), 6000)),
+    ]);
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn("Operating with offline cache. Please check internet connection.");
+    if (error instanceof Error && (error.message.includes('offline') || error.message.includes('timeout'))) {
+      console.warn('Operating with offline cache. Slow or offline network detected.');
     }
     return false;
   }
 }
 
-// Initial test
-testFirestoreConnection();
+// Initial non-blocking test
+testFirestoreConnection().catch(() => {});
 
 export enum OperationType {
   CREATE = 'create',
@@ -118,6 +141,8 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 export {
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithCredential,
   fbSignInAnonymously,
   linkWithPopup,
