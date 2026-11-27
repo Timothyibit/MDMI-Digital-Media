@@ -173,9 +173,13 @@ export default function App() {
       }).catch(() => {});
 
       // 2. Rigorous background & minimized lifecycle management:
-      // When app resumes from background or screen is unlocked, catch up on broadcasts & retry queues
+      // When app resumes from background or screen is unlocked, catch up on broadcasts & retry queues (debounced)
+      let lastResumeSyncAt = 0;
       CapApp.addListener('appStateChange', ({ isActive }) => {
         if (isActive) {
+          const now = Date.now();
+          if (now - lastResumeSyncAt < 3000) return;
+          lastResumeSyncAt = now;
           useNotificationStore.getState().checkAndSyncPermissions().catch(() => {});
           useNotificationStore.getState().retryPendingDeliveries().catch(() => {});
           useNotificationStore.getState().flushOutgoingQueue().catch(() => {});
@@ -187,7 +191,10 @@ export default function App() {
       // Daily morning offline check via Capacitor LocalNotifications (silent check — never loop OS settings prompt)
       LocalNotifications.checkPermissions().then((status) => {
         if (status.display === 'granted') {
-          const savedTime = localStorage.getItem('mdmi_notification_reminder_time') || '07:00';
+          const savedTime =
+            localStorage.getItem('mdmi_notification_reminder_time') ||
+            localStorage.getItem('mdmi_daily_reminder_time') ||
+            '07:00';
           scheduleNativeDailyReminder(savedTime).catch(() => {});
         }
       }).catch(() => {});

@@ -7,16 +7,26 @@
 -keep interface com.getcapacitor.** { *; }
 -keep class * extends com.getcapacitor.Plugin { *; }
 
-# Keep app classes & Codetrix Google Auth plugin
+# Keep app classes & Google Sign-In plugins
 -keep class org.mdmi.devotionals.** { *; }
 -keep class com.codetrixstudio.capacitor.GoogleAuth.** { *; }
 
-# Keep Firebase messaging & notifications
+# Keep Google Play Services Auth & Sign-In classes for R8 release builds (prevents status 10 / missing ID token)
+-keep class com.google.android.gms.auth.** { *; }
+-keep interface com.google.android.gms.auth.** { *; }
+-keep class com.google.android.gms.common.api.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+
+# Keep Firebase messaging, installation & notifications
 -keep class com.google.firebase.** { *; }
+-keep interface com.google.firebase.** { *; }
 -keep class com.capacitorjs.plugins.** { *; }
+-keep class com.capacitorjs.plugins.pushnotifications.** { *; }
+-keep class com.capacitorjs.plugins.localnotifications.** { *; }
 
 # Ignore warnings for optional/unreferenced transitive classes (e.g. Kotlin KTX extensions)
 -dontwarn com.google.firebase.**
+-dontwarn com.google.android.gms.**
 -dontwarn com.capacitorjs.**
 -dontwarn com.getcapacitor.**
 -dontwarn org.apache.cordova.**

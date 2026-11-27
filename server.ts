@@ -71,6 +71,17 @@ async function startServer() {
 
   app.use(express.json({ limit: '10mb' }));
 
+  // Allow cross-origin API calls from native Capacitor Android/iOS WebViews (https://localhost / capacitor://localhost)
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range, X-Requested-With');
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
   // AI Auto Text-to-Speech Endpoint using @google/genai gemini-3.1-flash-tts-preview
   app.post('/api/tts', async (req, res) => {
     try {
@@ -490,6 +501,7 @@ async function startServer() {
 
   function toFirestoreValue(val: any): any {
     if (val === null || val === undefined) return { nullValue: null };
+    if (val instanceof Date) return { timestampValue: val.toISOString() };
     if (typeof val === 'string') return { stringValue: val };
     if (typeof val === 'boolean') return { booleanValue: val };
     if (typeof val === 'number') {
@@ -846,20 +858,44 @@ async function startServer() {
     return { totalTokens: candidates.length, delivered, pruned, fcmActive: true };
   }
 
-  // Query notification status and device counts
+  // Query notification status and device counts (merges in-memory and Firestore device_tokens)
   app.get('/api/notifications/status', async (_req, res) => {
-    const devices = Array.from(registeredDevices.values());
+    const mergedMap = new Map<string, { platform: string; permission: string; hasToken: boolean }>();
+    for (const d of registeredDevices.values()) {
+      mergedMap.set(d.id, {
+        platform: d.platform,
+        permission: d.permission,
+        hasToken: Boolean(d.token),
+      });
+    }
+    const firestoreDevices = await firestoreListDocs('device_tokens', 500).catch(() => []);
+    for (const docItem of firestoreDevices) {
+      const parsed = fromFirestoreDoc(docItem);
+      const id = parsed.deviceId || parsed.id;
+      if (!id) continue;
+      mergedMap.set(id, {
+        platform: parsed.platform || 'android',
+        permission: parsed.permission || 'default',
+        hasToken: Boolean(parsed.token),
+      });
+    }
+
+    const devices = Array.from(mergedMap.values());
     const counts = {
       total: devices.length,
       web: devices.filter((d) => d.platform === 'web').length,
       android: devices.filter((d) => d.platform === 'android').length,
       ios: devices.filter((d) => d.platform === 'ios').length,
       granted: devices.filter((d) => d.permission === 'granted').length,
+      withFcmToken: devices.filter((d) => d.hasToken).length,
     };
 
+    const fcmAuth = await getFcmAuth();
     const hasServiceAccount =
+      Boolean(fcmAuth) ||
       fs.existsSync(path.join(__dirname, 'service-account.json')) ||
-      Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
+      Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_KEY) ||
+      Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
 
     return res.json({
       status: 'online',
@@ -940,11 +976,12 @@ async function startServer() {
         id || `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       rememberDispatchedId(broadcastId);
 
-      const nowIso = new Date().toISOString();
+      const nowDate = new Date();
+      const nowIso = nowDate.toISOString();
       const computedExpiresAt =
         expiresAt ||
         (ttlHours && Number(ttlHours) > 0
-          ? new Date(Date.now() + Number(ttlHours) * 3600 * 1000).toISOString()
+          ? new Date(nowDate.getTime() + Number(ttlHours) * 3600 * 1000).toISOString()
           : null);
 
       // Ensure Firestore notifications collection has this doc if client wasn't able to write it directly
@@ -958,7 +995,7 @@ async function startServer() {
             type: type || 'broadcast',
             devotionalId: devotionalId || null,
             createdBy: createdBy || 'Ministry Overseer',
-            createdAt: nowIso,
+            createdAt: nowDate,
             read: false,
             targetGroup: 'personal',
             targetUserId,
@@ -977,7 +1014,7 @@ async function startServer() {
             type: type || 'broadcast',
             devotionalId: devotionalId || null,
             createdBy: createdBy || 'Ministry Overseer',
-            createdAt: nowIso,
+            createdAt: nowDate,
             targetGroup: targetGroup || 'all',
             targetUserIds: Array.isArray(targetUserIds) ? targetUserIds : null,
             expiresAt: computedExpiresAt,
@@ -1022,21 +1059,42 @@ async function startServer() {
     }
   });
 
-  // Watch newest Firestore notifications via descending runQuery (prevents missing broadcasts when >5 exist)
+  // Watch newest Firestore notifications via time-windowed timestampValue query + string fallback
+  // (avoids Firestore mixed Timestamp-vs-String sort hiding new serverTimestamp() docs below limit:25)
   let watcherInitialized = false;
   setInterval(async () => {
     try {
-      const docs = await firestoreRunQuery({
-        from: [{ collectionId: 'notifications' }],
-        orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
-        limit: 25,
-      });
+      const now = Date.now();
+      const cutoffIso = new Date(now - 10 * 60 * 1000).toISOString();
+      const [recentTimestampDocs, recentOrderDocs] = await Promise.all([
+        firestoreRunQuery({
+          from: [{ collectionId: 'notifications' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'createdAt' },
+              op: 'GREATER_THAN_OR_EQUAL',
+              value: { timestampValue: cutoffIso },
+            },
+          },
+          limit: 25,
+        }),
+        firestoreRunQuery({
+          from: [{ collectionId: 'notifications' }],
+          orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+          limit: 15,
+        }),
+      ]);
+
+      const mergedDocsMap = new Map<string, any>();
+      for (const d of [...recentTimestampDocs, ...recentOrderDocs]) {
+        if (d?.name) mergedDocsMap.set(d.name, d);
+      }
+      const docs = Array.from(mergedDocsMap.values());
       if (docs.length === 0) {
         watcherInitialized = true;
         return;
       }
 
-      const now = Date.now();
       for (const docItem of docs) {
         const parsed = fromFirestoreDoc(docItem);
         const notifId = parsed.id || '';
@@ -1228,7 +1286,7 @@ async function startServer() {
           type: item.type || 'broadcast',
           devotionalId: item.devotionalId || null,
           createdBy: `${item.createdBy || 'Ministry Overseer'} (${sourceTag})`,
-          createdAt: nowIso,
+          createdAt: now,
           targetGroup: item.targetGroup || 'all',
           targetUserIds: item.targetUserIds || null,
           expiresAt,

@@ -174,7 +174,11 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
 /** Returns the live backend API base URL when running in native Capacitor on Android */
 export function getApiBaseUrl(): string {
   if (typeof window !== 'undefined' && Capacitor.isNativePlatform()) {
-    return 'https://ais-dev-noshvwsdf4lvq2c2pvcajb-458537113715.europe-west3.run.app';
+    const configured = (import.meta as any)?.env?.VITE_API_BASE_URL;
+    if (configured && typeof configured === 'string' && configured.trim()) {
+      return configured.trim().replace(/\/+$/, '');
+    }
+    return 'https://mdmi-devotionals-tjtech.ai.studio';
   }
   return '';
 }
@@ -224,24 +228,29 @@ export async function syncDeviceRegistration(
 
     // 1. Record directly in Firestore device_tokens collection for permanent cloud persistence
     try {
-      const { db, doc, setDoc, serverTimestamp } = await import('../lib/firebase');
-      await setDoc(
-        doc(db, 'device_tokens', deviceId),
-        {
-          deviceId,
-          token: savedToken || null,
-          platform,
-          permission,
-          userId: userId || null,
-          userGroup: savedGroup,
-          emailVerified:
-            typeof userMeta?.emailVerified === 'boolean' ? userMeta.emailVerified : null,
-          isAdmin: typeof userMeta?.isAdmin === 'boolean' ? userMeta.isAdmin : null,
-          userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+      const { db, auth, doc, setDoc, serverTimestamp } = await import('../lib/firebase');
+      const resolvedUid = userId || auth.currentUser?.uid || undefined;
+      const docPayload: Record<string, any> = {
+        deviceId,
+        platform,
+        permission,
+        userGroup: savedGroup,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        updatedAt: serverTimestamp(),
+      };
+      if (savedToken) {
+        docPayload.token = savedToken;
+      }
+      if (resolvedUid) {
+        docPayload.userId = resolvedUid;
+      }
+      if (typeof userMeta?.emailVerified === 'boolean') {
+        docPayload.emailVerified = userMeta.emailVerified;
+      }
+      if (typeof userMeta?.isAdmin === 'boolean') {
+        docPayload.isAdmin = userMeta.isAdmin;
+      }
+      await setDoc(doc(db, 'device_tokens', deviceId), docPayload, { merge: true });
     } catch (dbErr) {
       console.info('Firestore device token write notice:', dbErr);
     }
@@ -356,6 +365,45 @@ export async function initPushNotifications(
   }
 }
 
+let pushRegisterPromise: Promise<boolean> | null = null;
+
+/** Ensure native Android FCM token registration runs whenever notifications are allowed */
+export async function ensureNativePushRegistered(
+  userId?: string,
+  userMeta?: DeviceUserMetadata
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !Capacitor.isNativePlatform()) {
+    return false;
+  }
+  if (pushRegisterPromise) {
+    return pushRegisterPromise;
+  }
+  pushRegisterPromise = (async () => {
+    try {
+      await ensureNotificationChannels();
+      let permStatus = await PushNotifications.checkPermissions();
+      if (permStatus.receive !== 'granted') {
+        permStatus = await PushNotifications.requestPermissions().catch(() => permStatus);
+      }
+      if (permStatus.receive === 'granted') {
+        await PushNotifications.register();
+        const cached = localStorage.getItem('mdmi_fcm_token');
+        if (cached) {
+          syncDeviceRegistration('granted', userId, cached, userMeta).catch(() => {});
+        }
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn('ensureNativePushRegistered notice:', err);
+      return false;
+    } finally {
+      pushRegisterPromise = null;
+    }
+  })();
+  return pushRegisterPromise;
+}
+
 /** Trigger backend test push notification */
 export async function triggerBackendTestPush(
   title?: string,
@@ -453,6 +501,9 @@ export async function checkAndSyncNotificationPermission(
       if (res.display === 'granted') {
         localStorage.setItem('mdmi_notification_permission', 'granted');
         await ensureNotificationChannels();
+        if (!localStorage.getItem('mdmi_fcm_token')) {
+          ensureNativePushRegistered(userId, userMeta).catch(() => {});
+        }
         syncDeviceRegistration('granted', userId, undefined, userMeta).catch(() => {});
         return 'granted';
       }
@@ -496,7 +547,13 @@ export async function requestDeviceNotificationPermission(userId?: string): Prom
         localStorage.setItem('mdmi_notification_permission', 'granted');
         await ensureNotificationChannels();
 
-        const savedReminder = localStorage.getItem('mdmi_daily_reminder_time') || '07:00';
+        // Register FCM Push token right when user grants notification permission
+        ensureNativePushRegistered(userId).catch(() => {});
+
+        const savedReminder =
+          localStorage.getItem('mdmi_notification_reminder_time') ||
+          localStorage.getItem('mdmi_daily_reminder_time') ||
+          '07:00';
         scheduleNativeDailyReminder(savedReminder).catch(() => {});
       } else {
         localStorage.setItem('mdmi_notification_permission', 'denied');
@@ -604,7 +661,7 @@ export async function showDeviceNotification(
             isExactMandatory: false,
             extra: payloadData,
             schedule: {
-              at: new Date(Date.now() + 100),
+              at: new Date(Date.now() - 500),
               allowWhileIdle: true,
             },
           },

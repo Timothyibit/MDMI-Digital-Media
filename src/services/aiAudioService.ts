@@ -34,7 +34,11 @@ export function getApiBaseUrl(): string {
       window.location.protocol === 'capacitor:' ||
       (window.location.hostname === 'localhost' && window.location.port !== '3000');
     if (isLocalCapacitor) {
-      return 'https://ais-dev-noshvwsdf4lvq2c2pvcajb-458537113715.europe-west3.run.app';
+      const configured = (import.meta as any)?.env?.VITE_API_BASE_URL;
+      if (configured && typeof configured === 'string' && configured.trim()) {
+        return configured.trim().replace(/\/+$/, '');
+      }
+      return 'https://mdmi-devotionals-tjtech.ai.studio';
     }
   }
   return '';
