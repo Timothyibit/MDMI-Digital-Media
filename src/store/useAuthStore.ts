@@ -38,6 +38,16 @@ import {
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'ibitoyetimothy5@gmail.com';
 
+const MdmiGoogleAuthPlugin = registerPlugin<{
+  signIn: (opts?: { serverClientId?: string }) => Promise<{
+    idToken?: string;
+    email?: string;
+    displayName?: string;
+    photoUrl?: string;
+  }>;
+  getSigningInfo?: () => Promise<{ packageName?: string; sha1?: string; sha256?: string }>;
+}>('MdmiGoogleAuth');
+
 interface WeeklySummary {
   days: DailyActivityItem[];
   totalMinutes: number;
@@ -559,16 +569,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         // 1. Prefer native MdmiGoogleAuth plugin on Android (avoids scopes JSONArray crash & blocking tokeninfo HTTP call)
         try {
-          const MdmiGoogleAuth = registerPlugin<{
-            signIn: (opts?: { serverClientId?: string }) => Promise<{
-              idToken?: string;
-              email?: string;
-              displayName?: string;
-              photoUrl?: string;
-            }>;
-          }>('MdmiGoogleAuth');
-
-          const nativeResult = await MdmiGoogleAuth.signIn({ serverClientId: webClientId });
+          const nativeResult = await MdmiGoogleAuthPlugin.signIn({ serverClientId: webClientId });
           idToken = nativeResult?.idToken;
         } catch (mdmiPluginErr: any) {
           const errCode = String(mdmiPluginErr?.code || '');
@@ -832,10 +833,14 @@ export const useAuthStore = create<AuthState>((set, get) => {
         lowerMsg.includes('status 12500') ||
         lowerMsg.includes('developer_error')
       ) {
+        const shaMatch = errMsg.match(/SHA-1:\s*([A-Fa-f0-9:]+)/);
+        const shaInfo = shaMatch ? ` [SHA-1: ${shaMatch[1]}]` : '';
         errorMessage =
           'Google Sign-In Play Services configuration mismatch on this build (code ' +
           (errCode || '10') +
-          '). Please update the app or sign in with Email & Password below.';
+          ')' +
+          shaInfo +
+          '. Please update the app or sign in with Email & Password below.';
       } else if (errCode === 'auth/web-storage-unsupported' || errCode === 'auth/operation-not-supported-in-this-environment') {
         errorMessage =
           'This mobile browser restricts Google Sign-In storage or popups. Open in Chrome/Safari or sign in with Email & Password below.';
